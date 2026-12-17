@@ -1,6 +1,17 @@
-import type { FacetRow, RefererTag, UACategory } from '../types';
+import type {
+  FacetRow,
+  RefererTag,
+  RewriteRuleGroup,
+  RuleDecision,
+  UACategory,
+} from '../types';
 import { formatBytesCompact } from './charts';
-import { getMatchingTagsForReferer } from './tags';
+import { getMatchingTagsForReferer, normalizeRefererKey } from './tags';
+
+export interface RuleTableRenderOptions {
+  ruleBuilderMode?: boolean;
+  activeRuleGroup?: RewriteRuleGroup | null;
+}
 
 export interface FacetTablesCallbacks {
   onToggleServiceId: (serviceId: number) => void;
@@ -11,6 +22,11 @@ export interface FacetTablesCallbacks {
   onToggleRefererTag?: (tagId: string, refererKey: string) => void;
   onCreateAndAssignRefererTag?: (tagName: string, refererKey: string) => void;
   onOpenTagsModal?: () => void;
+  onRuleToggleService?: (serviceId: number, label: string, decision: RuleDecision) => void;
+  onRuleToggleUri?: (uriId: number, stem: string, decision: RuleDecision) => void;
+  onRuleToggleUaCategory?: (category: UACategory, label: string, decision: RuleDecision) => void;
+  onRuleToggleUaRaw?: (uaId: number, label: string, sublabel: string | undefined, decision: RuleDecision) => void;
+  onRuleToggleReferer?: (refererKey: string, decision: RuleDecision) => void;
 }
 
 export class FacetTablesRenderer {
@@ -19,6 +35,8 @@ export class FacetTablesRenderer {
   private refererTableBody: HTMLElement;
   private callbacks: FacetTablesCallbacks;
   private expandedUaCategories = new Set<string>(['bot_script', 'gis']);
+  private ruleBuilderMode: boolean = false;
+  private activeRuleGroup: RewriteRuleGroup | null = null;
 
   constructor(options: {
     uriTableBody: HTMLElement;
@@ -32,12 +50,61 @@ export class FacetTablesRenderer {
     this.callbacks = options.callbacks;
   }
 
-  public renderUriTable(rows: FacetRow[], mode: 'service' | 'raw'): void {
+  public setRuleBuilderState(
+    ruleBuilderMode: boolean,
+    activeRuleGroup: RewriteRuleGroup | null
+  ): void {
+    this.ruleBuilderMode = ruleBuilderMode;
+    this.activeRuleGroup = activeRuleGroup;
+  }
+
+  private renderRuleActionButtonsHtml(
+    decision: RuleDecision | null,
+    dataAttrs: string,
+    targetTitle: string
+  ): string {
+    const allowActive = decision === 'allow' ? 'active' : '';
+    const blockActive = decision === 'block' ? 'active' : '';
+    return `<span class="rule-row-actions">
+      <button type="button" class="rule-action-btn allow-btn ${allowActive}" data-rule-decision="allow" ${dataAttrs} title="Allow ${escapeHtml(
+        targetTitle
+      )} in active IIS Rewrite Rule Group">✓ Allow</button>
+      <button type="button" class="rule-action-btn block-btn ${blockActive}" data-rule-decision="block" ${dataAttrs} title="Block (403) ${escapeHtml(
+        targetTitle
+      )} in active IIS Rewrite Rule Group">✕ Block</button>
+    </span>`;
+  }
+
+  public renderUriTable(
+    rows: FacetRow[],
+    mode: 'service' | 'raw',
+    ruleOptions?: RuleTableRenderOptions
+  ): void {
     if (!rows || rows.length === 0) {
       this.uriTableBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching ${
         mode === 'service' ? 'services' : 'URIs'
       }</td></tr>`;
       return;
+    }
+
+    const isRuleMode =
+      ruleOptions?.ruleBuilderMode !== undefined
+        ? ruleOptions.ruleBuilderMode
+        : this.ruleBuilderMode;
+    const activeGroup =
+      ruleOptions?.activeRuleGroup !== undefined
+        ? ruleOptions.activeRuleGroup
+        : this.activeRuleGroup;
+
+    const serviceDecisionMap = new Map<number, RuleDecision>();
+    const uriDecisionMap = new Map<number, RuleDecision>();
+    if (isRuleMode && activeGroup) {
+      for (const s of activeGroup.services) {
+        serviceDecisionMap.set(s.serviceId, s.decision);
+      }
+      for (const u of activeGroup.uris) {
+        uriDecisionMap.set(u.uriId, u.decision);
+      }
     }
 
     let maxCount = 1;
@@ -48,15 +115,35 @@ export class FacetTablesRenderer {
     this.uriTableBody.innerHTML = rows
       .map((row) => {
         const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
+        const numKey = Number(row.key);
+        const decision = isRuleMode
+          ? mode === 'service'
+            ? serviceDecisionMap.get(numKey) ?? null
+            : uriDecisionMap.get(numKey) ?? null
+          : null;
+        const ruleRowClass =
+          decision === 'allow'
+            ? 'rule-row-allowed'
+            : decision === 'block'
+              ? 'rule-row-blocked'
+              : '';
         const badgeHtml = row.sublabel
           ? `<span class="row-subbadge">${escapeHtml(row.sublabel)}</span>`
           : '';
+        const ruleBtnsHtml = isRuleMode
+          ? this.renderRuleActionButtonsHtml(
+              decision,
+              `data-uri-key="${numKey}" data-uri-label="${escapeHtml(row.label)}"`,
+              row.label
+            )
+          : '';
         return `
-          <tr class="facet-row ${row.isSelected ? 'selected' : ''}" data-key="${row.key}">
+          <tr class="facet-row ${row.isSelected ? 'selected' : ''} ${ruleRowClass}" data-key="${row.key}">
             <td class="col-label" title="${escapeHtml(row.label)}">
               <div class="label-with-bar">
                 <div class="pct-bar" style="width:${barW}%"></div>
                 <div class="label-content">
+                  ${ruleBtnsHtml}
                   <span class="primary-label">${escapeHtml(row.label)}</span>
                   ${badgeHtml}
                 </div>
@@ -69,6 +156,22 @@ export class FacetTablesRenderer {
         `;
       })
       .join('');
+
+    this.uriTableBody.querySelectorAll('.rule-action-btn').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const el = btn as HTMLElement;
+        const decision = el.dataset.ruleDecision as RuleDecision | undefined;
+        const id = Number(el.dataset.uriKey);
+        const label = el.dataset.uriLabel || '';
+        if (!decision || isNaN(id)) return;
+        if (mode === 'service') {
+          this.callbacks.onRuleToggleService?.(id, label, decision);
+        } else {
+          this.callbacks.onRuleToggleUri?.(id, label, decision);
+        }
+      });
+    });
 
     this.uriTableBody.querySelectorAll('.facet-row').forEach((tr) => {
       tr.addEventListener('click', () => {
@@ -84,10 +187,30 @@ export class FacetTablesRenderer {
     });
   }
 
-  public renderUaTable(rows: FacetRow[], mode: 'category' | 'raw'): void {
+  public renderUaTable(
+    rows: FacetRow[],
+    mode: 'category' | 'raw',
+    ruleOptions?: RuleTableRenderOptions
+  ): void {
     if (!rows || rows.length === 0) {
       this.uaTableBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching User-Agents</td></tr>`;
       return;
+    }
+
+    const isRuleMode =
+      ruleOptions?.ruleBuilderMode !== undefined
+        ? ruleOptions.ruleBuilderMode
+        : this.ruleBuilderMode;
+    const activeGroup =
+      ruleOptions?.activeRuleGroup !== undefined
+        ? ruleOptions.activeRuleGroup
+        : this.activeRuleGroup;
+
+    const uaDecisionByKey = new Map<string, RuleDecision>();
+    if (isRuleMode && activeGroup) {
+      for (const ua of activeGroup.userAgents) {
+        uaDecisionByKey.set(ua.key, ua.decision);
+      }
     }
 
     let maxCount = 1;
@@ -102,9 +225,25 @@ export class FacetTablesRenderer {
         const isExpanded = this.expandedUaCategories.has(catKey);
         const barW = Math.max(1, Math.round((catRow.count / maxCount) * 100));
         const catBadgeClass = `ua-cat-${catKey}`;
+        const catDecision = isRuleMode ? uaDecisionByKey.get(`cat:${catKey}`) ?? null : null;
+        const catRuleRowClass =
+          catDecision === 'allow'
+            ? 'rule-row-allowed'
+            : catDecision === 'block'
+              ? 'rule-row-blocked'
+              : '';
+        const catRuleBtns = isRuleMode
+          ? this.renderRuleActionButtonsHtml(
+              catDecision,
+              `data-rule-ua-kind="category" data-rule-ua-cat="${escapeHtml(
+                catKey
+              )}" data-rule-ua-label="${escapeHtml(catRow.label)}"`,
+              catRow.label
+            )
+          : '';
 
         htmlParts.push(`
-          <tr class="facet-row ua-category-row ${catRow.isSelected ? 'selected' : ''}" data-cat="${escapeHtml(catKey)}">
+          <tr class="facet-row ua-category-row ${catRow.isSelected ? 'selected' : ''} ${catRuleRowClass}" data-cat="${escapeHtml(catKey)}">
             <td class="col-label">
               <div class="label-with-bar">
                 <div class="pct-bar ${catBadgeClass}-bar" style="width:${barW}%"></div>
@@ -112,6 +251,7 @@ export class FacetTablesRenderer {
                   <button type="button" class="expand-btn" data-expand-cat="${escapeHtml(catKey)}" title="Expand / collapse individual User-Agent strings">
                     ${isExpanded ? '▼' : '▶'}
                   </button>
+                  ${catRuleBtns}
                   <span class="ua-cat-pill ${catBadgeClass}">${escapeHtml(catRow.label)}</span>
                   <span class="row-subbadge">${escapeHtml(catRow.sublabel || '')}</span>
                 </div>
@@ -130,12 +270,31 @@ export class FacetTablesRenderer {
           }
           for (const child of catRow.children) {
             const chBarW = Math.max(1, Math.round((child.count / maxChild) * 100));
+            const childDecision = isRuleMode
+              ? uaDecisionByKey.get(`ua:${child.key}`) ?? null
+              : null;
+            const childRuleRowClass =
+              childDecision === 'allow'
+                ? 'rule-row-allowed'
+                : childDecision === 'block'
+                  ? 'rule-row-blocked'
+                  : '';
+            const childRuleBtns = isRuleMode
+              ? this.renderRuleActionButtonsHtml(
+                  childDecision,
+                  `data-rule-ua-kind="raw" data-rule-ua-id="${child.key}" data-rule-ua-label="${escapeHtml(
+                    child.label
+                  )}" data-rule-ua-sublabel="${escapeHtml(child.sublabel || '')}"`,
+                  child.label
+                )
+              : '';
             htmlParts.push(`
-              <tr class="facet-row ua-child-row ${child.isSelected ? 'selected' : ''}" data-ua-id="${child.key}">
+              <tr class="facet-row ua-child-row ${child.isSelected ? 'selected' : ''} ${childRuleRowClass}" data-ua-id="${child.key}">
                 <td class="col-label child-indent" title="${escapeHtml(child.label)}">
                   <div class="label-with-bar">
                     <div class="pct-bar child-pct-bar" style="width:${chBarW}%"></div>
                     <div class="label-content">
+                      ${childRuleBtns}
                       <span class="family-tag">${escapeHtml(child.sublabel || '')}</span>
                       <span class="primary-label mono-sm">${escapeHtml(child.label)}</span>
                     </div>
@@ -163,9 +322,11 @@ export class FacetTablesRenderer {
           } else {
             this.expandedUaCategories.add(catKey);
           }
-          this.renderUaTable(rows, mode);
+          this.renderUaTable(rows, mode, ruleOptions);
         });
       });
+
+      this.attachUaRuleActionListeners();
 
       // Attach category filter click listeners
       this.uaTableBody.querySelectorAll('.ua-category-row').forEach((tr) => {
@@ -191,12 +352,31 @@ export class FacetTablesRenderer {
         .map((row) => {
           const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
           const catClass = `ua-cat-${row.category || 'bot_script'}`;
+          const rawDecision = isRuleMode
+            ? uaDecisionByKey.get(`ua:${row.key}`) ?? null
+            : null;
+          const rawRuleRowClass =
+            rawDecision === 'allow'
+              ? 'rule-row-allowed'
+              : rawDecision === 'block'
+                ? 'rule-row-blocked'
+                : '';
+          const rawRuleBtns = isRuleMode
+            ? this.renderRuleActionButtonsHtml(
+                rawDecision,
+                `data-rule-ua-kind="raw" data-rule-ua-id="${row.key}" data-rule-ua-label="${escapeHtml(
+                  row.label
+                )}" data-rule-ua-sublabel="${escapeHtml(row.sublabel || '')}"`,
+                row.label
+              )
+            : '';
           return `
-            <tr class="facet-row ${row.isSelected ? 'selected' : ''}" data-ua-id="${row.key}">
+            <tr class="facet-row ${row.isSelected ? 'selected' : ''} ${rawRuleRowClass}" data-ua-id="${row.key}">
               <td class="col-label" title="${escapeHtml(row.label)}">
                 <div class="label-with-bar">
                   <div class="pct-bar ${catClass}-bar" style="width:${barW}%"></div>
                   <div class="label-content">
+                    ${rawRuleBtns}
                     <span class="row-subbadge">${escapeHtml(row.sublabel || '')}</span>
                     <span class="primary-label mono-sm">${escapeHtml(row.label)}</span>
                   </div>
@@ -210,6 +390,8 @@ export class FacetTablesRenderer {
         })
         .join('');
 
+      this.attachUaRuleActionListeners();
+
       this.uaTableBody.querySelectorAll('.facet-row').forEach((tr) => {
         tr.addEventListener('click', () => {
           const uaId = Number((tr as HTMLElement).dataset.uaId);
@@ -221,10 +403,56 @@ export class FacetTablesRenderer {
     }
   }
 
-  public renderRefererTable(rows: FacetRow[], tags: readonly RefererTag[] = []): void {
+  private attachUaRuleActionListeners(): void {
+    this.uaTableBody.querySelectorAll('.rule-action-btn').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const el = btn as HTMLElement;
+        const decision = el.dataset.ruleDecision as RuleDecision | undefined;
+        const kind = el.dataset.ruleUaKind;
+        if (!decision) return;
+        if (kind === 'category') {
+          const cat = el.dataset.ruleUaCat as UACategory | undefined;
+          const label = el.dataset.ruleUaLabel || '';
+          if (cat) {
+            this.callbacks.onRuleToggleUaCategory?.(cat, label, decision);
+          }
+        } else {
+          const uaId = Number(el.dataset.ruleUaId);
+          const label = el.dataset.ruleUaLabel || '';
+          const sublabel = el.dataset.ruleUaSublabel || undefined;
+          if (!isNaN(uaId)) {
+            this.callbacks.onRuleToggleUaRaw?.(uaId, label, sublabel, decision);
+          }
+        }
+      });
+    });
+  }
+
+  public renderRefererTable(
+    rows: FacetRow[],
+    tags: readonly RefererTag[] = [],
+    ruleOptions?: RuleTableRenderOptions
+  ): void {
     if (!rows || rows.length === 0) {
       this.refererTableBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching Referers</td></tr>`;
       return;
+    }
+
+    const isRuleMode =
+      ruleOptions?.ruleBuilderMode !== undefined
+        ? ruleOptions.ruleBuilderMode
+        : this.ruleBuilderMode;
+    const activeGroup =
+      ruleOptions?.activeRuleGroup !== undefined
+        ? ruleOptions.activeRuleGroup
+        : this.activeRuleGroup;
+
+    const refererDecisionByNormKey = new Map<string, RuleDecision>();
+    if (isRuleMode && activeGroup) {
+      for (const r of activeGroup.referers) {
+        refererDecisionByNormKey.set(normalizeRefererKey(r.key), r.decision);
+      }
     }
 
     let maxCount = 1;
@@ -238,6 +466,23 @@ export class FacetTablesRenderer {
       const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
       const keyStr = String(row.key);
       const matches = tags.length > 0 ? getMatchingTagsForReferer(keyStr, tags) : [];
+
+      const refDecision = isRuleMode
+        ? refererDecisionByNormKey.get(normalizeRefererKey(keyStr)) ?? null
+        : null;
+      const refRuleRowClass =
+        refDecision === 'allow'
+          ? 'rule-row-allowed'
+          : refDecision === 'block'
+            ? 'rule-row-blocked'
+            : '';
+      const refRuleBtns = isRuleMode
+        ? this.renderRuleActionButtonsHtml(
+            refDecision,
+            `data-rule-ref-key="${escapeHtml(keyStr)}"`,
+            keyStr
+          )
+        : '';
 
       const badgesHtml =
         matches.length > 0
@@ -257,11 +502,12 @@ export class FacetTablesRenderer {
           : '';
 
       htmlParts.push(`
-        <tr class="facet-row referer-main-row ${row.isSelected ? 'selected' : ''}" data-ref-key="${escapeHtml(keyStr)}">
+        <tr class="facet-row referer-main-row ${row.isSelected ? 'selected' : ''} ${refRuleRowClass}" data-ref-key="${escapeHtml(keyStr)}">
           <td class="col-label" title="${escapeHtml(row.label)}">
             <div class="label-with-bar">
               <div class="pct-bar ref-pct-bar" style="width:${barW}%"></div>
               <div class="label-content">
+                ${refRuleBtns}
                 <span class="primary-label">${escapeHtml(row.label)}</span>
                 ${badgesHtml}
               </div>
@@ -273,8 +519,10 @@ export class FacetTablesRenderer {
         </tr>
       `);
 
-      // When a referer row is selected (filtered), render the quick one-click tag bar directly beneath it
-      if (row.isSelected) {
+      // When a referer row is selected (filtered) AND we are NOT in Rule Builder Mode,
+      // render the quick one-click tag bar directly beneath it.
+      // In Rule Builder Mode, suppress this inline tagging bar to avoid UI clutter.
+      if (row.isSelected && !isRuleMode) {
         const matchByTagId = new Map(matches.map((m) => [m.tagId, m]));
         const tagPillsHtml =
           tags.length > 0
@@ -331,6 +579,18 @@ export class FacetTablesRenderer {
     }
 
     this.refererTableBody.innerHTML = htmlParts.join('');
+
+    this.refererTableBody.querySelectorAll('.rule-action-btn').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const el = btn as HTMLElement;
+        const decision = el.dataset.ruleDecision as RuleDecision | undefined;
+        const refKey = el.dataset.ruleRefKey;
+        if (decision && refKey !== undefined) {
+          this.callbacks.onRuleToggleReferer?.(refKey, decision);
+        }
+      });
+    });
 
     this.refererTableBody.querySelectorAll('.referer-main-row').forEach((tr) => {
       tr.addEventListener('click', () => {

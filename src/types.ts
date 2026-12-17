@@ -84,6 +84,84 @@ export interface FilterState {
   tagFilterKeys?: string[];      // Resolved referer keys for selectedTagIds (used by Worker & RawLogReader)
   taggedRefererKeys?: string[];  // All referer keys present in any tag (used by Worker to compute exact metrics)
   displayTimeZone?: string;      // Resolved IANA timezone for display and Hour-of-Day/Day-of-Week bucketing (defaults to "UTC")
+  ruleGroups?: RewriteRuleGroup[]; // Optional IIS URL Rewrite rule groups for live traffic impact simulation
+  refererTags?: RefererTag[];      // Optional RefererTag definitions used to expand tag targets during simulation
+}
+
+export type RuleDecision = 'allow' | 'block';
+export type RefererHeaderMode = 'both' | 'referer' | 'origin';
+
+export interface RuleTargetService {
+  serviceId: number;
+  label: string;
+  folder: string | null;
+  serviceName: string;
+  serviceType: string;
+  decision: RuleDecision;
+}
+
+export interface RuleTargetUri {
+  uriId: number;
+  stem: string;
+  decision: RuleDecision;
+}
+
+export interface RuleTargetUserAgent {
+  key: string;             // "cat:bot_script" or "ua:123"
+  kind: 'category' | 'raw';
+  category?: UACategory;
+  uaId?: number;
+  label: string;
+  family?: string;
+  decision: RuleDecision;
+}
+
+export interface RuleTargetReferer {
+  key: string;             // e.g. "conservation.ca.gov" or "(Direct / None)"
+  decision: RuleDecision;
+  headerMode?: RefererHeaderMode; // Optional per-item override; defaults to group.refererHeaderMode
+}
+
+export interface RuleTargetRefererTag {
+  tagId: string;
+  tagName: string;
+  decision: RuleDecision;
+  headerMode?: RefererHeaderMode; // Optional per-tag override; defaults to group.refererHeaderMode
+}
+
+export interface RewriteRuleGroup {
+  id: string;
+  name: string;
+  enabled: boolean;
+  description?: string;
+  refererHeaderMode: RefererHeaderMode; // 'both' | 'referer' | 'origin'
+  allowEmptyReferer: boolean;           // If true, empty "-" referer is exempted from allowlist blocks
+  exemptOptionsRequests: boolean;       // If true, HTTP OPTIONS preflights are not blocked
+  exemptHealthChecks: boolean;          // If true, ELB/UptimeRobot health probes are not blocked
+  services: RuleTargetService[];
+  uris: RuleTargetUri[];
+  userAgents: RuleTargetUserAgent[];
+  referers: RuleTargetReferer[];
+  refererTags: RuleTargetRefererTag[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RuleGroupImpactMetrics {
+  blockedRequests: number;
+  blockedBytes: number;
+  matchedScopeRequests: number;
+}
+
+export interface RuleImpactSummary {
+  totalEvaluatedRequests: number;
+  totalEvaluatedBytes: number;
+  blockedRequests: number;
+  blockedBytes: number;
+  blockedPercent: number;
+  allowedRequests: number;
+  allowedBytes: number;
+  byGroupId: Record<string, RuleGroupImpactMetrics>;
 }
 
 export interface TaggedRefererItem {
@@ -161,6 +239,7 @@ export interface QueryResultPayload {
   uaRows: FacetRow[];
   refererRows: FacetRow[];
   refererMetricsByKey?: Record<string, RefererMetricsSummary>;
+  ruleImpact?: RuleImpactSummary;
   totalDistinctUris: number;
   totalDistinctUas: number;
   totalDistinctReferers: number;

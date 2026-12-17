@@ -244,7 +244,7 @@ export interface RuleImpactSummary {
 
 # Delivery Steps
 
-### Stage 1: Implement IIS URL Rewrite Rule Store, Regex/XML Synthesizer, and Cube Impact Simulator
+### ✓ Step 1: Implement IIS URL Rewrite Rule Store, Regex/XML Synthesizer, and Cube Impact Simulator
 A dedicated `src/client/ruleBuilder.ts` module and Web Worker simulator manage multi-rule groups, expand Referer Tags and ArcGIS Services into base URL/URI regex patterns, support `HTTP_REFERER` / `HTTP_ORIGIN` / `both` matching, and compute exact blocked vs. allowed traffic metrics.
 
 - Extend `src/types.ts` with `RuleDecision`, `RefererHeaderMode`, `RewriteRuleGroup`, `RuleTargetService`, `RuleTargetUri`, `RuleTargetUserAgent`, `RuleTargetReferer`, `RuleTargetRefererTag`, and `RuleImpactSummary`.
@@ -252,13 +252,13 @@ A dedicated `src/client/ruleBuilder.ts` module and Web Worker simulator manage m
 - Update `src/client/worker.ts` (`CubeQueryEngine`) to evaluate active `RewriteRuleGroup[]` against the filtered hourly cube and return `RuleImpactSummary` (`blockedRequests`, `blockedBytes`, `allowedRequests`, and per-group breakdown).
 - Update `src/server.ts` (`buildClientBundle`) to bundle `ruleBuilder` into `public/js/bundle.js`.
 
-### Stage 2: Add Rule Builder Mode Toggle, Row Allow/Block Controls, Decluttered Referer View, and Docked Rule Tray
+### ✓ Step 2: Add Rule Builder Mode Toggle, Row Allow/Block Controls, Decluttered Referer View, and Docked Rule Tray
 Toggling Rule Builder Mode displays one-click `[Allow]` and `[Block]` buttons on URI/Service, User-Agent, and Referer rows, hides Referer inline tagging clutter while preserving Tag Filter pills, and shows a docked Rule Builder Tray with live traffic impact.
 
 - Update `src/client/tables.ts` (`renderUriTable`, `renderUaTable`, `renderRefererTable`) to render `[✓ Allow]` and `[✕ Block]` action pills when `ruleBuilderMode` is active, and suppress `.referer-quick-tag-row` in `renderRefererTable` during Rule Builder Mode while keeping row tag badges intact.
 - Update `public/index.html`, `public/styles.css`, and `src/client/app.ts` to add the **🛡️ Rule Builder** toggle button in the top bar, hide `#btn-open-tags-modal` while in Rule Builder Mode (keeping `#referer-tag-filter-bar` active), and render the docked **Rule Builder Tray** showing active Rule Group selector, Allow/Block item counts, Referer Tag quick-add selector, `Referer / Origin / Both` toggle, and live simulated `Blocked (403)` request/bandwidth counters.
 
-### Stage 3: Build Multi-Rule Manager & IIS XML Export Modal, Automated Tests, and Documentation
+### ✓ Step 3: Build Multi-Rule Manager & IIS XML Export Modal, Automated Tests, and Documentation
 A full Rule Builder Modal lets users manage multiple named Rule Groups, customize Referer/Origin header modes and safety toggles, preview and copy/download IIS `web.config` XML or Markdown/JSON summaries, verified by unit and integration tests.
 
 - Add the **IIS URL Rewrite Rule Builder Modal** in `public/index.html`, `public/styles.css`, and `src/client/app.ts` with multi-rule group tabs, categorized `Allow` and `Block` item chips (with per-referer `Referer` / `Origin` / `Both` selector), safety checkboxes (`Exempt OPTIONS`, `Exempt Health Checks`, `Allow Empty Referer`), live XML preview, and **Copy XML**, **Download `web.config`**, **Download Policy Summary (`.md`)**, and **Export/Import JSON** buttons.

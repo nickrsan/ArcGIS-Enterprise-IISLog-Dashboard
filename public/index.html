@@ -83,6 +83,9 @@
       </div>
 
       <div class="filter-actions">
+        <button type="button" id="btn-toggle-rule-mode" class="rule-mode-btn" title="Toggle IIS URL Rewrite Rule Builder Mode to mark URIs, User-Agents, Referers, and Tags as Allow or Block (403)">
+          🛡️ Rule Builder <span id="rule-mode-count-pill" class="rule-mode-count-pill">0</span>
+        </button>
         <button type="button" id="btn-share-view" class="share-btn" title="Copy a shareable link with the current filters, time range, and timezone">🔗 Share Link</button>
         <button type="button" id="btn-reset-filters" class="reset-btn">Reset All Filters</button>
       </div>
@@ -352,6 +355,99 @@
           </thead>
           <tbody id="modal-tags-tbody"></tbody>
         </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Docked IIS URL Rewrite Rule Builder Tray (visible when Rule Builder Mode is active) -->
+  <aside id="rule-builder-tray" class="rule-builder-tray hidden" aria-label="IIS URL Rewrite Rule Builder Tray">
+    <div class="rule-tray-inner">
+      <div class="rule-tray-section">
+        <span class="rule-tray-badge">🛡️ Rule Builder Mode</span>
+        <label class="rule-tray-field-label" for="tray-rule-group-select">Active Rule:</label>
+        <select id="tray-rule-group-select" class="rule-tray-select" title="Choose active Rule Group to add Allow/Block targets to"></select>
+        <button type="button" id="btn-tray-new-group" class="pill-btn" title="Create a new named Rule Group">+ New Rule</button>
+      </div>
+
+      <div class="rule-tray-section">
+        <label class="rule-tray-field-label" for="tray-referer-mode-select">Referer Match:</label>
+        <select id="tray-referer-mode-select" class="rule-tray-select" title="Check allowed/blocked referer domains against HTTP_REFERER, HTTP_ORIGIN, or both">
+          <option value="both">Referer or Origin (Both)</option>
+          <option value="referer">Referer Only ({HTTP_REFERER})</option>
+          <option value="origin">Origin Only ({HTTP_ORIGIN})</option>
+        </select>
+
+        <div id="tray-tag-quick-wrap" class="tray-tag-quick-wrap">
+          <select id="tray-referer-tag-select" class="rule-tray-select" title="Add a saved Referer Tag (expanded as base URLs) to the active Rule Group"></select>
+          <button type="button" id="btn-tray-allow-tag" class="rule-action-btn allow-btn" title="Allow all base URLs in selected Referer Tag">✓ Allow Tag</button>
+          <button type="button" id="btn-tray-block-tag" class="rule-action-btn block-btn" title="Block (403) all base URLs in selected Referer Tag">✕ Block Tag</button>
+        </div>
+      </div>
+
+      <div class="rule-tray-section rule-tray-summary-section">
+        <div id="tray-group-summary" class="tray-group-summary"></div>
+        <div id="tray-impact-badge" class="tray-impact-badge" title="Simulated traffic impact across the active filter time window">
+          Simulated Impact: 0 blocked
+        </div>
+      </div>
+
+      <div class="rule-tray-actions">
+        <button type="button" id="btn-tray-clear-group" class="pill-btn" title="Clear all Allow/Block items in the active Rule Group">Clear Group</button>
+        <button type="button" id="btn-open-rule-modal" class="rule-generate-btn" title="Open IIS URL Rewrite Rule Generator &amp; Multi-Rule Manager">
+          ⚙ Generate IIS Rules / XML
+        </button>
+        <button type="button" id="btn-exit-rule-mode" class="modal-close-btn tray-close-btn" title="Exit Rule Builder Mode">&times;</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- IIS URL Rewrite Rule Builder & XML Export Modal -->
+  <div id="rule-builder-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rule-modal-title">
+    <div class="modal-dialog rule-modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="rule-modal-title" class="modal-title">🛡️ IIS URL Rewrite Rule Generator &amp; Multi-Rule Policy Manager</h3>
+          <p class="modal-subtitle">
+            Synthesizes ready-to-deploy IIS <code>&lt;system.webServer&gt;&lt;rewrite&gt;&lt;rules&gt;</code> XML (<code>403 Forbidden</code> &amp; allowlists) from your selected Services/URIs, Referers/Origins, Referer Tags (expanded to base URLs), and User-Agents.
+          </p>
+        </div>
+        <button type="button" id="btn-close-rule-modal" class="modal-close-btn" title="Close modal">&times;</button>
+      </div>
+
+      <!-- Rule Group Tabs & Impact Strip -->
+      <div class="modal-tabs-toolbar rule-modal-tabs-bar">
+        <div id="rule-modal-group-tabs" class="modal-tag-tabs"></div>
+        <div class="modal-export-actions">
+          <input type="text" id="input-new-rule-group-name" class="facet-search" placeholder="New rule group name..." maxlength="60" style="width: 190px;" />
+          <button type="button" id="btn-modal-create-rule-group" class="pill-btn active">+ Add Rule Group</button>
+        </div>
+      </div>
+
+      <!-- Active Rule Group Configuration & Safeguards -->
+      <div id="rule-modal-active-group-config" class="rule-modal-group-config"></div>
+
+      <!-- Two-Column Workspace: Left = Categorized Allow/Block Items, Right = Live IIS web.config XML Preview -->
+      <div class="rule-modal-workspace">
+        <div id="rule-modal-items-panel" class="rule-modal-items-panel"></div>
+        <div class="rule-modal-xml-panel">
+          <div class="rule-xml-header">
+            <div>
+              <span class="filter-label">Generated IIS <code>web.config</code> URL Rewrite XML</span>
+              <span id="rule-modal-impact-summary" class="rule-xml-impact-sub"></span>
+            </div>
+            <div class="rule-xml-actions">
+              <button type="button" id="btn-copy-rule-xml" class="pill-btn active" title="Copy generated IIS XML to clipboard">📋 Copy XML</button>
+              <button type="button" id="btn-download-rule-xml" class="pill-btn" title="Download IIS web.config XML file">⬇ Download web.config</button>
+              <button type="button" id="btn-download-rule-md" class="pill-btn" title="Download human-readable Markdown Policy Summary">⬇ Policy Summary (.md)</button>
+              <button type="button" id="btn-export-rules-json" class="pill-btn" title="Export all Rule Groups as JSON backup">⬇ Export JSON</button>
+              <label class="pill-btn" style="cursor: pointer;" title="Import Rule Groups from a JSON backup file">
+                ⬆ Import JSON
+                <input type="file" id="input-import-rules-json" accept=".json" style="display: none;" />
+              </label>
+            </div>
+          </div>
+          <pre class="rule-xml-code-wrap"><code id="rule-modal-xml-code"></code></pre>
+        </div>
       </div>
     </div>
   </div>

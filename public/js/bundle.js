@@ -1,5 +1,5 @@
 (function() {
-  window.__INLINE_WORKER_SOURCE__ = "var exports = {};\n\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.CubeQueryEngine = void 0;\nexports.doesRefererKeyMatchTarget = doesRefererKeyMatchTarget;\nexports.sliceRefererAtDepth = sliceRefererAtDepth;\nconst CUBE_MAGIC = 0x49495343;\nconst CUBE_HEADER_BYTES = 16;\nconst UA_CATEGORY_LABELS = {\n    browser: 'Typical Browser',\n    gis: 'GIS Client',\n    monitoring: 'Monitoring / Health Check',\n    bot_script: 'Bots / Scripts',\n};\nconst ALL_UA_CATEGORIES = ['browser', 'gis', 'bot_script', 'monitoring'];\nclass CubeQueryEngine {\n    constructor(dicts, cubeBuffer) {\n        // Precomputed referer depth mapping caches\n        // depthKey -> { groupLabels: string[], refererIdToGroupId: Uint32Array }\n        this.refererDepthCache = new Map();\n        // Precomputed referer target mask cache: normalizedTargetKey -> Uint8Array[referers.length]\n        this.refererTargetMaskCache = new Map();\n        // Precomputed timezone calendar lookup cache: timeZone -> { hourOfDay, dayOfWeek, hourLabels, dayKeys }\n        this.timeZoneLookupCache = new Map();\n        this.dicts = dicts;\n        const header = new DataView(cubeBuffer, 0, CUBE_HEADER_BYTES);\n        const magic = header.getUint32(0, true);\n        if (magic !== CUBE_MAGIC) {\n            throw new Error(`Invalid cube.bin magic header: 0x${magic.toString(16)}`);\n        }\n        const rowCount = header.getUint32(8, true);\n        this.rowCount = rowCount;\n        let offset = CUBE_HEADER_BYTES;\n        this.colTotalBytes = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colTotalTime = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colUriId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colUaId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colRefererId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colCount = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colHourIdx = new Uint16Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 2;\n        this.colStatusIdx = new Uint8Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 1;\n        this.colFlags = new Uint8Array(cubeBuffer, offset, rowCount);\n        // Precompute uriId -> serviceId\n        this.uriToServiceId = new Uint32Array(dicts.uris.length);\n        for (let i = 0; i < dicts.uris.length; i++) {\n            this.uriToServiceId[i] = dicts.uris[i].serviceId;\n        }\n        // Precompute uaId -> categoryIdx (0: browser, 1: gis, 2: bot_script, 3: monitoring)\n        this.uaToCategoryIdx = new Uint8Array(dicts.userAgents.length);\n        for (let i = 0; i < dicts.userAgents.length; i++) {\n            const cat = dicts.userAgents[i].category;\n            this.uaToCategoryIdx[i] =\n                cat === 'browser' ? 0 : cat === 'gis' ? 1 : cat === 'bot_script' ? 2 : 3;\n        }\n        // Precompute hour-of-day (0..23) and day-of-week (0..6) for each hourIdx\n        this.hourOfDayByHourIdx = new Uint8Array(dicts.hours.length);\n        this.dayOfWeekByHourIdx = new Uint8Array(dicts.hours.length);\n        for (let i = 0; i < dicts.hours.length; i++) {\n            const dt = new Date(dicts.hours[i]);\n            this.hourOfDayByHourIdx[i] = dt.getUTCHours();\n            this.dayOfWeekByHourIdx[i] = dt.getUTCDay();\n        }\n        this.serviceCounts = new Float64Array(dicts.services.length);\n        this.serviceBytes = new Float64Array(dicts.services.length);\n        this.serviceTimes = new Float64Array(dicts.services.length);\n        this.uriCounts = new Float64Array(dicts.uris.length);\n        this.uriBytes = new Float64Array(dicts.uris.length);\n        this.uriTimes = new Float64Array(dicts.uris.length);\n        this.uaCounts = new Float64Array(dicts.userAgents.length);\n        this.uaBytes = new Float64Array(dicts.userAgents.length);\n        this.uaTimes = new Float64Array(dicts.userAgents.length);\n        this.refererCounts = new Float64Array(dicts.referers.length);\n        this.refererBytes = new Float64Array(dicts.referers.length);\n        this.refererTimes = new Float64Array(dicts.referers.length);\n    }\n    getRefererTargetMask(targetKey) {\n        const norm = normalizeRefererKeyWorker(targetKey);\n        const cached = this.refererTargetMaskCache.get(norm);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const mask = new Uint8Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            if (doesRefererKeyMatchTarget(entry.host, norm) ||\n                (entry.raw !== '-' && doesRefererKeyMatchTarget(entry.raw, norm))) {\n                mask[i] = 1;\n            }\n        }\n        this.refererTargetMaskCache.set(norm, mask);\n        return mask;\n    }\n    getRefererDepthMapping(depth) {\n        const cached = this.refererDepthCache.get(depth);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const groupLabels = [];\n        const labelToId = new Map();\n        const refererIdToGroupId = new Uint32Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            const key = sliceRefererAtDepth(entry, depth);\n            let gId = labelToId.get(key);\n            if (gId === undefined) {\n                gId = groupLabels.length;\n                groupLabels.push(key);\n                labelToId.set(key, gId);\n            }\n            refererIdToGroupId[i] = gId;\n        }\n        const built = { groupLabels, refererIdToGroupId };\n        this.refererDepthCache.set(depth, built);\n        return built;\n    }\n    /**\n     * Returns a cached lookup table mapping each `hourIdx` in `dicts.hours` to its\n     * hour-of-day (0..23), day-of-week (0=Sun..6=Sat), formatted hourly label, and\n     * `YYYY-MM-DD` date key in the requested IANA `timeZone` (defaults to 'UTC').\n     */\n    getTimeZoneLookup(requestedTz) {\n        const cleanTz = (requestedTz || 'UTC').trim() || 'UTC';\n        const isUtc = cleanTz.toUpperCase() === 'UTC';\n        const cacheKey = isUtc ? 'UTC' : cleanTz;\n        const cached = this.timeZoneLookupCache.get(cacheKey);\n        if (cached)\n            return cached;\n        const numHours = this.dicts.hours.length;\n        if (isUtc) {\n            const dayKeys = new Array(numHours);\n            for (let i = 0; i < numHours; i++) {\n                dayKeys[i] = this.dicts.hours[i].slice(0, 10);\n            }\n            const utcLookup = {\n                hourOfDay: this.hourOfDayByHourIdx,\n                dayOfWeek: this.dayOfWeekByHourIdx,\n                hourLabels: this.dicts.hours,\n                dayKeys,\n            };\n            this.timeZoneLookupCache.set('UTC', utcLookup);\n            return utcLookup;\n        }\n        let formatter;\n        try {\n            formatter = new Intl.DateTimeFormat('en-US', {\n                timeZone: cleanTz,\n                year: 'numeric',\n                month: '2-digit',\n                day: '2-digit',\n                weekday: 'short',\n                hour: '2-digit',\n                minute: '2-digit',\n                timeZoneName: 'short',\n                hourCycle: 'h23',\n            });\n        }\n        catch {\n            return this.getTimeZoneLookup('UTC');\n        }\n        const weekdayMap = {\n            Sun: 0,\n            Mon: 1,\n            Tue: 2,\n            Wed: 3,\n            Thu: 4,\n            Fri: 5,\n            Sat: 6,\n        };\n        const hourOfDay = new Uint8Array(numHours);\n        const dayOfWeek = new Uint8Array(numHours);\n        const hourLabels = new Array(numHours);\n        const dayKeys = new Array(numHours);\n        for (let i = 0; i < numHours; i++) {\n            const dt = new Date(this.dicts.hours[i]);\n            const parts = formatter.formatToParts(dt);\n            let year = '1970';\n            let month = '01';\n            let day = '01';\n            let hourNum = 0;\n            let hourStr = '00';\n            let dow = 0;\n            let tzShort = cleanTz;\n            for (const p of parts) {\n                if (p.type === 'year')\n                    year = p.value;\n                else if (p.type === 'month')\n                    month = p.value.padStart(2, '0');\n                else if (p.type === 'day')\n                    day = p.value.padStart(2, '0');\n                else if (p.type === 'hour') {\n                    hourNum = Number(p.value) % 24;\n                    hourStr = String(hourNum).padStart(2, '0');\n                }\n                else if (p.type === 'weekday') {\n                    dow = weekdayMap[p.value] ?? dt.getUTCDay();\n                }\n                else if (p.type === 'timeZoneName') {\n                    tzShort = p.value;\n                }\n            }\n            hourOfDay[i] = hourNum;\n            dayOfWeek[i] = dow;\n            const dayKey = `${year}-${month}-${day}`;\n            dayKeys[i] = dayKey;\n            hourLabels[i] = `${dayKey} ${hourStr}:00 ${tzShort}`;\n        }\n        const builtLookup = { hourOfDay, dayOfWeek, hourLabels, dayKeys };\n        this.timeZoneLookupCache.set(cacheKey, builtLookup);\n        return builtLookup;\n    }\n    executeQuery(filter, topNLimit = 150, uriSearch = '', uaSearch = '', refererSearch = '') {\n        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        const numHours = this.dicts.hours.length;\n        const startHour = Math.max(0, Math.min(filter.startHourIdx ?? 0, numHours - 1));\n        const endHour = Math.max(startHour, Math.min(filter.endHourIdx ?? numHours - 1, numHours - 1));\n        const excludeHealth = Boolean(filter.excludeHealthChecks);\n        // Build fastUint8 lookup masks for each facet dimension\n        const hasServiceFilter = filter.selectedServiceIds && filter.selectedServiceIds.length > 0;\n        const hasUriFilter = filter.selectedUriIds && filter.selectedUriIds.length > 0;\n        let uriAllowedMask = null;\n        if (hasServiceFilter || hasUriFilter) {\n            uriAllowedMask = new Uint8Array(this.dicts.uris.length);\n            const serviceSet = hasServiceFilter ? new Set(filter.selectedServiceIds) : null;\n            const uriSet = hasUriFilter ? new Set(filter.selectedUriIds) : null;\n            for (let i = 0; i < this.dicts.uris.length; i++) {\n                const sMatch = serviceSet ? serviceSet.has(this.uriToServiceId[i]) : true;\n                const uMatch = uriSet ? uriSet.has(i) : true;\n                if (sMatch && uMatch) {\n                    uriAllowedMask[i] = 1;\n                }\n            }\n        }\n        const hasUaCatFilter = filter.selectedUaCategories && filter.selectedUaCategories.length > 0;\n        const hasUaIdFilter = filter.selectedUaIds && filter.selectedUaIds.length > 0;\n        let uaAllowedMask = null;\n        if (hasUaCatFilter || hasUaIdFilter) {\n            uaAllowedMask = new Uint8Array(this.dicts.userAgents.length);\n            const catSet = hasUaCatFilter ? new Set(filter.selectedUaCategories) : null;\n            const idSet = hasUaIdFilter ? new Set(filter.selectedUaIds) : null;\n            for (let i = 0; i < this.dicts.userAgents.length; i++) {\n                const cMatch = catSet ? catSet.has(this.dicts.userAgents[i].category) : true;\n                const iMatch = idSet ? idSet.has(i) : true;\n                if (cMatch && iMatch) {\n                    uaAllowedMask[i] = 1;\n                }\n            }\n        }\n        const refMapping = this.getRefererDepthMapping(filter.refererDepth);\n        const refIdToGroup = refMapping.refererIdToGroupId;\n        const numRefGroups = refMapping.groupLabels.length;\n        const hasRefFilter = filter.selectedRefererKeys && filter.selectedRefererKeys.length > 0;\n        const hasTagIdFilter = filter.selectedTagIds && filter.selectedTagIds.length > 0;\n        const tagFilterKeys = filter.tagFilterKeys || [];\n        let refIdAllowedMask = null;\n        if (hasRefFilter || hasTagIdFilter) {\n            const numReferers = this.dicts.referers.length;\n            let selectedRefMask = null;\n            if (hasRefFilter) {\n                selectedRefMask = new Uint8Array(numReferers);\n                for (const key of filter.selectedRefererKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedRefMask[r] = 1;\n                    }\n                }\n            }\n            let selectedTagMask = null;\n            if (hasTagIdFilter) {\n                selectedTagMask = new Uint8Array(numReferers);\n                for (const key of tagFilterKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedTagMask[r] = 1;\n                    }\n                }\n            }\n            if (selectedRefMask && selectedTagMask) {\n                refIdAllowedMask = new Uint8Array(numReferers);\n                for (let r = 0; r < numReferers; r++) {\n                    if (selectedRefMask[r] === 1 && selectedTagMask[r] === 1) {\n                        refIdAllowedMask[r] = 1;\n                    }\n                }\n            }\n            else {\n                refIdAllowedMask = selectedRefMask || selectedTagMask;\n            }\n        }\n        const hasStatusFilter = filter.selectedStatuses && filter.selectedStatuses.length > 0;\n        let statusIdxAllowedMask = null;\n        if (hasStatusFilter) {\n            statusIdxAllowedMask = new Uint8Array(this.dicts.statuses.length);\n            const stSet = new Set(filter.selectedStatuses);\n            for (let s = 0; s < this.dicts.statuses.length; s++) {\n                const code = this.dicts.statuses[s];\n                const cls = Math.floor(code / 100);\n                if (stSet.has(code) || stSet.has(cls)) {\n                    statusIdxAllowedMask[s] = 1;\n                }\n            }\n        }\n        // Reset accumulation buffers\n        const useServiceRollup = filter.uriMode === 'service';\n        if (useServiceRollup) {\n            this.serviceCounts.fill(0);\n            this.serviceBytes.fill(0);\n            this.serviceTimes.fill(0);\n        }\n        else {\n            this.uriCounts.fill(0);\n            this.uriBytes.fill(0);\n            this.uriTimes.fill(0);\n        }\n        this.uaCounts.fill(0);\n        this.uaBytes.fill(0);\n        this.uaTimes.fill(0);\n        const hasTaggedKeys = filter.taggedRefererKeys && filter.taggedRefererKeys.length > 0;\n        if (hasTaggedKeys) {\n            this.refererCounts.fill(0);\n            this.refererBytes.fill(0);\n            this.refererTimes.fill(0);\n        }\n        const refGroupCounts = new Float64Array(numRefGroups);\n        const refGroupBytes = new Float64Array(numRefGroups);\n        const refGroupTimes = new Float64Array(numRefGroups);\n        const hourCounts = new Float64Array(numHours);\n        const hourBytes = new Float64Array(numHours);\n        const hourTimes = new Float64Array(numHours);\n        const hourOfDayHistogram = new Float64Array(24);\n        const dayOfWeekHistogram = new Float64Array(7);\n        const statusCounts = new Float64Array(this.dicts.statuses.length);\n        const statusBytes = new Float64Array(this.dicts.statuses.length);\n        let totalRequests = 0;\n        let totalBytes = 0;\n        let totalTimeMs = 0;\n        let matchedTuples = 0;\n        // Binary search for starting tuple row since colHourIdx is sorted ascending\n        const colHourIdx = this.colHourIdx;\n        const rowCount = this.rowCount;\n        let lo = 0;\n        let hi = rowCount - 1;\n        let startRow = 0;\n        while (lo <= hi) {\n            const mid = (lo + hi) >>> 1;\n            if (colHourIdx[mid] < startHour) {\n                lo = mid + 1;\n            }\n            else {\n                startRow = mid;\n                hi = mid - 1;\n            }\n        }\n        const colFlags = this.colFlags;\n        const colStatusIdx = this.colStatusIdx;\n        const colUriId = this.colUriId;\n        const colUaId = this.colUaId;\n        const colRefererId = this.colRefererId;\n        const colCount = this.colCount;\n        const colTotalBytes = this.colTotalBytes;\n        const colTotalTime = this.colTotalTime;\n        const uriToServiceId = this.uriToServiceId;\n        const tzLookup = this.getTimeZoneLookup(filter.displayTimeZone);\n        const hourOfDayByHourIdx = tzLookup.hourOfDay;\n        const dayOfWeekByHourIdx = tzLookup.dayOfWeek;\n        for (let i = startRow; i < rowCount; i++) {\n            const h = colHourIdx[i];\n            if (h > endHour) {\n                break;\n            }\n            if (excludeHealth && (colFlags[i] & 1) !== 0) {\n                continue;\n            }\n            const stIdx = colStatusIdx[i];\n            if (statusIdxAllowedMask !== null && statusIdxAllowedMask[stIdx] === 0) {\n                continue;\n            }\n            const uId = colUriId[i];\n            if (uriAllowedMask !== null && uriAllowedMask[uId] === 0) {\n                continue;\n            }\n            const aId = colUaId[i];\n            if (uaAllowedMask !== null && uaAllowedMask[aId] === 0) {\n                continue;\n            }\n            const rId = colRefererId[i];\n            if (refIdAllowedMask !== null && refIdAllowedMask[rId] === 0) {\n                continue;\n            }\n            const rGroup = refIdToGroup[rId];\n            const c = colCount[i];\n            const b = colTotalBytes[i];\n            const t = colTotalTime[i];\n            matchedTuples++;\n            totalRequests += c;\n            totalBytes += b;\n            totalTimeMs += t;\n            hourCounts[h] += c;\n            hourBytes[h] += b;\n            hourTimes[h] += t;\n            hourOfDayHistogram[hourOfDayByHourIdx[h]] += c;\n            dayOfWeekHistogram[dayOfWeekByHourIdx[h]] += c;\n            statusCounts[stIdx] += c;\n            statusBytes[stIdx] += b;\n            if (useServiceRollup) {\n                const sId = uriToServiceId[uId];\n                this.serviceCounts[sId] += c;\n                this.serviceBytes[sId] += b;\n                this.serviceTimes[sId] += t;\n            }\n            else {\n                this.uriCounts[uId] += c;\n                this.uriBytes[uId] += b;\n                this.uriTimes[uId] += t;\n            }\n            this.uaCounts[aId] += c;\n            this.uaBytes[aId] += b;\n            this.uaTimes[aId] += t;\n            refGroupCounts[rGroup] += c;\n            refGroupBytes[rGroup] += b;\n            refGroupTimes[rGroup] += t;\n            if (hasTaggedKeys) {\n                this.refererCounts[rId] += c;\n                this.refererBytes[rId] += b;\n                this.refererTimes[rId] += t;\n            }\n        }\n        // Build Time Series (hourly if <= 14 days / 336 hours, otherwise daily)\n        const spanHours = endHour - startHour + 1;\n        const timeGranularity = spanHours <= 336 ? 'hour' : 'day';\n        const timeSeries = [];\n        if (timeGranularity === 'hour') {\n            for (let h = startHour; h <= endHour; h++) {\n                const c = hourCounts[h];\n                timeSeries.push({\n                    hourIdx: h,\n                    label: tzLookup.hourLabels[h],\n                    count: c,\n                    bytes: hourBytes[h],\n                    avgTimeMs: c > 0 ? hourTimes[h] / c : 0,\n                });\n            }\n        }\n        else {\n            const dayMap = new Map();\n            for (let h = startHour; h <= endHour; h++) {\n                const dayKey = tzLookup.dayKeys[h];\n                let bucket = dayMap.get(dayKey);\n                if (!bucket) {\n                    bucket = { firstHourIdx: h, count: 0, bytes: 0, time: 0 };\n                    dayMap.set(dayKey, bucket);\n                }\n                bucket.count += hourCounts[h];\n                bucket.bytes += hourBytes[h];\n                bucket.time += hourTimes[h];\n            }\n            for (const [dayKey, b] of dayMap.entries()) {\n                timeSeries.push({\n                    hourIdx: b.firstHourIdx,\n                    label: dayKey,\n                    count: b.count,\n                    bytes: b.bytes,\n                    avgTimeMs: b.count > 0 ? b.time / b.count : 0,\n                });\n            }\n        }\n        // Build Status Breakdown\n        const statusBreakdown = [];\n        for (let s = 0; s < this.dicts.statuses.length; s++) {\n            const c = statusCounts[s];\n            if (c > 0) {\n                statusBreakdown.push({\n                    status: this.dicts.statuses[s],\n                    count: c,\n                    bytes: statusBytes[s],\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                });\n            }\n        }\n        statusBreakdown.sort((a, b) => b.count - a.count);\n        // Build URI / Service Facet Rows\n        const uriSearchLower = uriSearch.trim().toLowerCase();\n        const uriRowsAll = [];\n        let totalDistinctUris = 0;\n        if (useServiceRollup) {\n            const selectedSet = new Set(filter.selectedServiceIds);\n            for (let sId = 0; sId < this.dicts.services.length; sId++) {\n                const c = this.serviceCounts[sId];\n                if (c <= 0 && !selectedSet.has(sId))\n                    continue;\n                totalDistinctUris++;\n                const srv = this.dicts.services[sId];\n                if (uriSearchLower && !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: sId,\n                    label: srv.label,\n                    sublabel: srv.serviceType,\n                    category: srv.folder || srv.serviceType,\n                    count: c,\n                    bytes: this.serviceBytes[sId],\n                    totalTimeMs: this.serviceTimes[sId],\n                    avgTimeMs: c > 0 ? this.serviceTimes[sId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(sId),\n                });\n            }\n        }\n        else {\n            const selectedSet = new Set(filter.selectedUriIds);\n            for (let uId = 0; uId < this.dicts.uris.length; uId++) {\n                const c = this.uriCounts[uId];\n                if (c <= 0 && !selectedSet.has(uId))\n                    continue;\n                totalDistinctUris++;\n                const u = this.dicts.uris[uId];\n                const srv = this.dicts.services[u.serviceId];\n                if (uriSearchLower &&\n                    !u.stem.toLowerCase().includes(uriSearchLower) &&\n                    !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: uId,\n                    label: u.stem,\n                    sublabel: `${srv.label} • ${u.operation}`,\n                    category: u.operation,\n                    count: c,\n                    bytes: this.uriBytes[uId],\n                    totalTimeMs: this.uriTimes[uId],\n                    avgTimeMs: c > 0 ? this.uriTimes[uId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(uId),\n                });\n            }\n        }\n        uriRowsAll.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const uriRows = uriRowsAll.slice(0, topNLimit);\n        // Build User-Agent Facet Rows\n        const uaSearchLower = uaSearch.trim().toLowerCase();\n        const uaRows = [];\n        let totalDistinctUas = 0;\n        const selectedUaIdSet = new Set(filter.selectedUaIds);\n        const selectedUaCatSet = new Set(filter.selectedUaCategories);\n        for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n            if (this.uaCounts[aId] > 0)\n                totalDistinctUas++;\n        }\n        if (filter.uaMode === 'category') {\n            const catGroups = new Map();\n            for (const cat of ALL_UA_CATEGORIES) {\n                catGroups.set(cat, { count: 0, bytes: 0, time: 0, children: [] });\n            }\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower) &&\n                    !UA_CATEGORY_LABELS[ua.category].toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                const grp = catGroups.get(ua.category);\n                grp.count += c;\n                grp.bytes += this.uaBytes[aId];\n                grp.time += this.uaTimes[aId];\n                grp.children.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: ua.family,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            for (const cat of ALL_UA_CATEGORIES) {\n                const grp = catGroups.get(cat);\n                const isCatSelected = selectedUaCatSet.has(cat);\n                if (grp.count <= 0 && !isCatSelected && grp.children.length === 0)\n                    continue;\n                grp.children.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n                const totalChildrenCount = grp.children.length;\n                const topChildren = grp.children.slice(0, 50);\n                uaRows.push({\n                    key: cat,\n                    label: UA_CATEGORY_LABELS[cat],\n                    sublabel: `${totalChildrenCount.toLocaleString()} distinct strings`,\n                    category: cat,\n                    count: grp.count,\n                    bytes: grp.bytes,\n                    totalTimeMs: grp.time,\n                    avgTimeMs: grp.count > 0 ? grp.time / grp.count : 0,\n                    percent: totalRequests > 0 ? (grp.count / totalRequests) * 100 : 0,\n                    isSelected: isCatSelected,\n                    children: topChildren,\n                });\n            }\n            uaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        }\n        else {\n            const allRawUaRows = [];\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                allRawUaRows.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: `${UA_CATEGORY_LABELS[ua.category]} • ${ua.family}`,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            allRawUaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n            uaRows.push(...allRawUaRows.slice(0, topNLimit));\n        }\n        // Build Referer Facet Rows at active depth\n        const refSearchLower = refererSearch.trim().toLowerCase();\n        const selectedRefSet = new Set(filter.selectedRefererKeys);\n        const allRefRows = [];\n        let totalDistinctReferers = 0;\n        for (let gId = 0; gId < numRefGroups; gId++) {\n            const c = refGroupCounts[gId];\n            const label = refMapping.groupLabels[gId];\n            const isSel = selectedRefSet.has(label);\n            if (c <= 0 && !isSel)\n                continue;\n            totalDistinctReferers++;\n            if (refSearchLower && !label.toLowerCase().includes(refSearchLower)) {\n                continue;\n            }\n            allRefRows.push({\n                key: label,\n                label,\n                count: c,\n                bytes: refGroupBytes[gId],\n                totalTimeMs: refGroupTimes[gId],\n                avgTimeMs: c > 0 ? refGroupTimes[gId] / c : 0,\n                percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                isSelected: isSel,\n            });\n        }\n        allRefRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const refererRows = allRefRows.slice(0, topNLimit);\n        // Build exact metrics lookup for tagged referers and their active-depth matches\n        const refererMetricsByKey = {};\n        for (const r of refererRows) {\n            const k = String(r.key);\n            refererMetricsByKey[k] = {\n                key: k,\n                count: r.count,\n                bytes: r.bytes,\n                totalTimeMs: r.totalTimeMs,\n                avgTimeMs: r.avgTimeMs,\n                percent: r.percent,\n            };\n        }\n        if (hasTaggedKeys && filter.taggedRefererKeys) {\n            const numReferers = this.dicts.referers.length;\n            for (const targetKey of filter.taggedRefererKeys) {\n                const mask = this.getRefererTargetMask(targetKey);\n                let c = 0;\n                let b = 0;\n                let t = 0;\n                for (let r = 0; r < numReferers; r++) {\n                    if (mask[r] === 1) {\n                        c += this.refererCounts[r];\n                        b += this.refererBytes[r];\n                        t += this.refererTimes[r];\n                    }\n                }\n                const summary = {\n                    key: targetKey,\n                    count: c,\n                    bytes: b,\n                    totalTimeMs: t,\n                    avgTimeMs: c > 0 ? t / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                };\n                refererMetricsByKey[targetKey] = summary;\n                refererMetricsByKey[normalizeRefererKeyWorker(targetKey)] = summary;\n            }\n            // Also include active-depth group rows that match any tagged referer key even if outside topNLimit\n            const normalizedTargets = filter.taggedRefererKeys.map(normalizeRefererKeyWorker);\n            for (let gId = 0; gId < numRefGroups; gId++) {\n                const c = refGroupCounts[gId];\n                if (c <= 0)\n                    continue;\n                const label = refMapping.groupLabels[gId];\n                if (refererMetricsByKey[label])\n                    continue;\n                for (const targ of normalizedTargets) {\n                    if (doesRefererKeyMatchTarget(label, targ)) {\n                        const b = refGroupBytes[gId];\n                        const t = refGroupTimes[gId];\n                        refererMetricsByKey[label] = {\n                            key: label,\n                            count: c,\n                            bytes: b,\n                            totalTimeMs: t,\n                            avgTimeMs: c > 0 ? t / c : 0,\n                            percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                        };\n                        break;\n                    }\n                }\n            }\n        }\n        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        return {\n            totalRequests,\n            totalBytes,\n            totalTimeMs,\n            avgTimeMs: totalRequests > 0 ? totalTimeMs / totalRequests : 0,\n            matchedTuples,\n            queryElapsedMs: Math.round((t1 - t0) * 100) / 100,\n            timeGranularity,\n            timeSeries,\n            hourOfDayHistogram: Array.from(hourOfDayHistogram),\n            dayOfWeekHistogram: Array.from(dayOfWeekHistogram),\n            statusBreakdown,\n            uriRows,\n            uaRows,\n            refererRows,\n            refererMetricsByKey,\n            totalDistinctUris,\n            totalDistinctUas,\n            totalDistinctReferers,\n        };\n    }\n}\nexports.CubeQueryEngine = CubeQueryEngine;\nfunction normalizeRefererKeyWorker(value) {\n    const trimmed = (value || '').trim();\n    if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === '(direct / none)') {\n        return '(direct / none)';\n    }\n    return trimmed.toLowerCase();\n}\nfunction extractHostWorker(refererKeyOrUrl) {\n    const norm = normalizeRefererKeyWorker(refererKeyOrUrl);\n    if (norm === '(direct / none)')\n        return norm;\n    let working = norm;\n    const schemeMatch = working.match(/^[a-z][a-z0-9+.-]*:\\/\\/(.*)$/i);\n    if (schemeMatch) {\n        working = schemeMatch[1];\n    }\n    else if (working.startsWith('//')) {\n        working = working.slice(2);\n    }\n    const slashIdx = working.search(/[/?#]/);\n    let hostPort = slashIdx >= 0 ? working.slice(0, slashIdx) : working;\n    const atIdx = hostPort.lastIndexOf('@');\n    if (atIdx >= 0)\n        hostPort = hostPort.slice(atIdx + 1);\n    if (!hostPort.startsWith('[')) {\n        const colonIdx = hostPort.indexOf(':');\n        if (colonIdx >= 0)\n            hostPort = hostPort.slice(0, colonIdx);\n    }\n    hostPort = hostPort.replace(/\\.+$/, '').trim();\n    if (hostPort.startsWith('www.') && hostPort.length > 4) {\n        hostPort = hostPort.slice(4);\n    }\n    return hostPort || '(direct / none)';\n}\nfunction isIpLiteralWorker(host) {\n    return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(host) || host.startsWith('[') || host.includes(':');\n}\nfunction doesRefererKeyMatchTarget(candidate, target) {\n    const candNorm = normalizeRefererKeyWorker(candidate);\n    const targNorm = normalizeRefererKeyWorker(target);\n    if (!candNorm || !targNorm)\n        return false;\n    if (candNorm === targNorm)\n        return true;\n    if (candNorm === '(direct / none)' || targNorm === '(direct / none)')\n        return false;\n    const targetIsFullUrl = targNorm.includes('://') || targNorm.includes('/');\n    if (targetIsFullUrl) {\n        if (candNorm.startsWith(targNorm)) {\n            const nextChar = candNorm.charAt(targNorm.length);\n            if (targNorm.endsWith('/') || nextChar === '/' || nextChar === '?' || nextChar === '#') {\n                return true;\n            }\n        }\n        return false;\n    }\n    const targHost = extractHostWorker(targNorm);\n    const candHost = extractHostWorker(candNorm);\n    if (candHost === targHost)\n        return true;\n    if (!isIpLiteralWorker(targHost) && !isIpLiteralWorker(candHost)) {\n        if (candHost.endsWith('.' + targHost))\n            return true;\n    }\n    return false;\n}\nfunction sliceRefererAtDepth(entry, depth) {\n    if (depth === -1) {\n        return entry.raw === '-' ? '(Direct / None)' : entry.raw;\n    }\n    if (depth === 0 || entry.isIpOrSpecial) {\n        return entry.host;\n    }\n    const count = Math.min(Math.max(1, depth), entry.revLabels.length);\n    const sliced = [];\n    for (let i = count - 1; i >= 0; i--) {\n        sliced.push(entry.revLabels[i]);\n    }\n    return sliced.join('.');\n}\n// Browser Web Worker message loop (active only when running inside a Web Worker)\nconst isBrowserWorker = typeof self !== 'undefined' &&\n    typeof self.postMessage === 'function' &&\n    typeof window === 'undefined';\nif (isBrowserWorker) {\n    let engine = null;\n    const workerSelf = self;\n    workerSelf.onmessage = async (ev) => {\n        const msg = ev.data;\n        if (!msg || typeof msg.type !== 'string')\n            return;\n        try {\n            if (msg.type === 'INIT') {\n                const baseCandidates = ['/data', '../data', './data'];\n                let dicts = null;\n                let cubeBuffer = null;\n                let lastErr = '';\n                for (const base of baseCandidates) {\n                    try {\n                        const [dictRes, cubeRes] = await Promise.all([\n                            fetch(`${base}/dictionaries.json`),\n                            fetch(`${base}/cube.bin`),\n                        ]);\n                        if (dictRes.ok && cubeRes.ok) {\n                            [dicts, cubeBuffer] = await Promise.all([\n                                dictRes.json(),\n                                cubeRes.arrayBuffer(),\n                            ]);\n                            break;\n                        }\n                        lastErr = `HTTP ${dictRes.status}/${cubeRes.status} at ${base}`;\n                    }\n                    catch (e) {\n                        lastErr = e instanceof Error ? e.message : String(e);\n                    }\n                }\n                if (!dicts || !cubeBuffer) {\n                    workerSelf.postMessage({\n                        type: 'NEED_LOCAL_FILES',\n                        reason: lastErr || 'Unable to fetch data files automatically (e.g. opened via file://).',\n                    });\n                    return;\n                }\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                });\n            }\n            else if (msg.type === 'INIT_FROM_BUFFERS') {\n                const dicts = msg.dicts;\n                const cubeBuffer = msg.cubeBuffer;\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                });\n            }\n            else if (msg.type === 'QUERY') {\n                if (!engine) {\n                    throw new Error('CubeQueryEngine is not initialized yet.');\n                }\n                const result = engine.executeQuery(msg.filter, msg.topNLimit || 150, msg.uriSearch || '', msg.uaSearch || '', msg.refererSearch || '');\n                workerSelf.postMessage({\n                    type: 'QUERY_RESULT',\n                    requestId: msg.requestId,\n                    result,\n                });\n            }\n        }\n        catch (err) {\n            workerSelf.postMessage({\n                type: 'ERROR',\n                error: err instanceof Error ? err.message : String(err),\n            });\n        }\n    };\n}\n";
+  window.__INLINE_WORKER_SOURCE__ = "var exports = {};\n\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.CubeQueryEngine = void 0;\nexports.doesRefererKeyMatchTarget = doesRefererKeyMatchTarget;\nexports.sliceRefererAtDepth = sliceRefererAtDepth;\nconst CUBE_MAGIC = 0x49495343;\nconst CUBE_HEADER_BYTES = 16;\nconst UA_CATEGORY_LABELS = {\n    browser: 'Typical Browser',\n    gis: 'GIS Client',\n    monitoring: 'Monitoring / Health Check',\n    bot_script: 'Bots / Scripts',\n};\nconst ALL_UA_CATEGORIES = ['browser', 'gis', 'bot_script', 'monitoring'];\nclass CubeQueryEngine {\n    constructor(dicts, cubeBuffer) {\n        // Precomputed referer depth mapping caches\n        // depthKey -> { groupLabels: string[], refererIdToGroupId: Uint32Array }\n        this.refererDepthCache = new Map();\n        // Precomputed referer target mask cache: normalizedTargetKey -> Uint8Array[referers.length]\n        this.refererTargetMaskCache = new Map();\n        // Precomputed timezone calendar lookup cache: timeZone -> { hourOfDay, dayOfWeek, hourLabels, dayKeys }\n        this.timeZoneLookupCache = new Map();\n        this.dicts = dicts;\n        const header = new DataView(cubeBuffer, 0, CUBE_HEADER_BYTES);\n        const magic = header.getUint32(0, true);\n        if (magic !== CUBE_MAGIC) {\n            throw new Error(`Invalid cube.bin magic header: 0x${magic.toString(16)}`);\n        }\n        const rowCount = header.getUint32(8, true);\n        this.rowCount = rowCount;\n        let offset = CUBE_HEADER_BYTES;\n        this.colTotalBytes = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colTotalTime = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colUriId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colUaId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colRefererId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colCount = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colHourIdx = new Uint16Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 2;\n        this.colStatusIdx = new Uint8Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 1;\n        this.colFlags = new Uint8Array(cubeBuffer, offset, rowCount);\n        // Precompute uriId -> serviceId\n        this.uriToServiceId = new Uint32Array(dicts.uris.length);\n        for (let i = 0; i < dicts.uris.length; i++) {\n            this.uriToServiceId[i] = dicts.uris[i].serviceId;\n        }\n        // Precompute uaId -> categoryIdx (0: browser, 1: gis, 2: bot_script, 3: monitoring)\n        this.uaToCategoryIdx = new Uint8Array(dicts.userAgents.length);\n        for (let i = 0; i < dicts.userAgents.length; i++) {\n            const cat = dicts.userAgents[i].category;\n            this.uaToCategoryIdx[i] =\n                cat === 'browser' ? 0 : cat === 'gis' ? 1 : cat === 'bot_script' ? 2 : 3;\n        }\n        // Precompute hour-of-day (0..23) and day-of-week (0..6) for each hourIdx\n        this.hourOfDayByHourIdx = new Uint8Array(dicts.hours.length);\n        this.dayOfWeekByHourIdx = new Uint8Array(dicts.hours.length);\n        for (let i = 0; i < dicts.hours.length; i++) {\n            const dt = new Date(dicts.hours[i]);\n            this.hourOfDayByHourIdx[i] = dt.getUTCHours();\n            this.dayOfWeekByHourIdx[i] = dt.getUTCDay();\n        }\n        this.serviceCounts = new Float64Array(dicts.services.length);\n        this.serviceBytes = new Float64Array(dicts.services.length);\n        this.serviceTimes = new Float64Array(dicts.services.length);\n        this.uriCounts = new Float64Array(dicts.uris.length);\n        this.uriBytes = new Float64Array(dicts.uris.length);\n        this.uriTimes = new Float64Array(dicts.uris.length);\n        this.uaCounts = new Float64Array(dicts.userAgents.length);\n        this.uaBytes = new Float64Array(dicts.userAgents.length);\n        this.uaTimes = new Float64Array(dicts.userAgents.length);\n        this.refererCounts = new Float64Array(dicts.referers.length);\n        this.refererBytes = new Float64Array(dicts.referers.length);\n        this.refererTimes = new Float64Array(dicts.referers.length);\n    }\n    getRefererTargetMask(targetKey) {\n        const norm = normalizeRefererKeyWorker(targetKey);\n        const cached = this.refererTargetMaskCache.get(norm);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const mask = new Uint8Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            if (doesRefererKeyMatchTarget(entry.host, norm) ||\n                (entry.raw !== '-' && doesRefererKeyMatchTarget(entry.raw, norm))) {\n                mask[i] = 1;\n            }\n        }\n        this.refererTargetMaskCache.set(norm, mask);\n        return mask;\n    }\n    getRefererDepthMapping(depth) {\n        const cached = this.refererDepthCache.get(depth);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const groupLabels = [];\n        const labelToId = new Map();\n        const refererIdToGroupId = new Uint32Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            const key = sliceRefererAtDepth(entry, depth);\n            let gId = labelToId.get(key);\n            if (gId === undefined) {\n                gId = groupLabels.length;\n                groupLabels.push(key);\n                labelToId.set(key, gId);\n            }\n            refererIdToGroupId[i] = gId;\n        }\n        const built = { groupLabels, refererIdToGroupId };\n        this.refererDepthCache.set(depth, built);\n        return built;\n    }\n    /**\n     * Returns a cached lookup table mapping each `hourIdx` in `dicts.hours` to its\n     * hour-of-day (0..23), day-of-week (0=Sun..6=Sat), formatted hourly label, and\n     * `YYYY-MM-DD` date key in the requested IANA `timeZone` (defaults to 'UTC').\n     */\n    getTimeZoneLookup(requestedTz) {\n        const cleanTz = (requestedTz || 'UTC').trim() || 'UTC';\n        const isUtc = cleanTz.toUpperCase() === 'UTC';\n        const cacheKey = isUtc ? 'UTC' : cleanTz;\n        const cached = this.timeZoneLookupCache.get(cacheKey);\n        if (cached)\n            return cached;\n        const numHours = this.dicts.hours.length;\n        if (isUtc) {\n            const dayKeys = new Array(numHours);\n            for (let i = 0; i < numHours; i++) {\n                dayKeys[i] = this.dicts.hours[i].slice(0, 10);\n            }\n            const utcLookup = {\n                hourOfDay: this.hourOfDayByHourIdx,\n                dayOfWeek: this.dayOfWeekByHourIdx,\n                hourLabels: this.dicts.hours,\n                dayKeys,\n            };\n            this.timeZoneLookupCache.set('UTC', utcLookup);\n            return utcLookup;\n        }\n        let formatter;\n        try {\n            formatter = new Intl.DateTimeFormat('en-US', {\n                timeZone: cleanTz,\n                year: 'numeric',\n                month: '2-digit',\n                day: '2-digit',\n                weekday: 'short',\n                hour: '2-digit',\n                minute: '2-digit',\n                timeZoneName: 'short',\n                hourCycle: 'h23',\n            });\n        }\n        catch {\n            return this.getTimeZoneLookup('UTC');\n        }\n        const weekdayMap = {\n            Sun: 0,\n            Mon: 1,\n            Tue: 2,\n            Wed: 3,\n            Thu: 4,\n            Fri: 5,\n            Sat: 6,\n        };\n        const hourOfDay = new Uint8Array(numHours);\n        const dayOfWeek = new Uint8Array(numHours);\n        const hourLabels = new Array(numHours);\n        const dayKeys = new Array(numHours);\n        for (let i = 0; i < numHours; i++) {\n            const dt = new Date(this.dicts.hours[i]);\n            const parts = formatter.formatToParts(dt);\n            let year = '1970';\n            let month = '01';\n            let day = '01';\n            let hourNum = 0;\n            let hourStr = '00';\n            let dow = 0;\n            let tzShort = cleanTz;\n            for (const p of parts) {\n                if (p.type === 'year')\n                    year = p.value;\n                else if (p.type === 'month')\n                    month = p.value.padStart(2, '0');\n                else if (p.type === 'day')\n                    day = p.value.padStart(2, '0');\n                else if (p.type === 'hour') {\n                    hourNum = Number(p.value) % 24;\n                    hourStr = String(hourNum).padStart(2, '0');\n                }\n                else if (p.type === 'weekday') {\n                    dow = weekdayMap[p.value] ?? dt.getUTCDay();\n                }\n                else if (p.type === 'timeZoneName') {\n                    tzShort = p.value;\n                }\n            }\n            hourOfDay[i] = hourNum;\n            dayOfWeek[i] = dow;\n            const dayKey = `${year}-${month}-${day}`;\n            dayKeys[i] = dayKey;\n            hourLabels[i] = `${dayKey} ${hourStr}:00 ${tzShort}`;\n        }\n        const builtLookup = { hourOfDay, dayOfWeek, hourLabels, dayKeys };\n        this.timeZoneLookupCache.set(cacheKey, builtLookup);\n        return builtLookup;\n    }\n    executeQuery(filter, topNLimit = 150, uriSearch = '', uaSearch = '', refererSearch = '') {\n        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        const numHours = this.dicts.hours.length;\n        const startHour = Math.max(0, Math.min(filter.startHourIdx ?? 0, numHours - 1));\n        const endHour = Math.max(startHour, Math.min(filter.endHourIdx ?? numHours - 1, numHours - 1));\n        const excludeHealth = Boolean(filter.excludeHealthChecks);\n        // Build fastUint8 lookup masks for each facet dimension\n        const hasServiceFilter = filter.selectedServiceIds && filter.selectedServiceIds.length > 0;\n        const hasUriFilter = filter.selectedUriIds && filter.selectedUriIds.length > 0;\n        let uriAllowedMask = null;\n        if (hasServiceFilter || hasUriFilter) {\n            uriAllowedMask = new Uint8Array(this.dicts.uris.length);\n            const serviceSet = hasServiceFilter ? new Set(filter.selectedServiceIds) : null;\n            const uriSet = hasUriFilter ? new Set(filter.selectedUriIds) : null;\n            for (let i = 0; i < this.dicts.uris.length; i++) {\n                const sMatch = serviceSet ? serviceSet.has(this.uriToServiceId[i]) : true;\n                const uMatch = uriSet ? uriSet.has(i) : true;\n                if (sMatch && uMatch) {\n                    uriAllowedMask[i] = 1;\n                }\n            }\n        }\n        const hasUaCatFilter = filter.selectedUaCategories && filter.selectedUaCategories.length > 0;\n        const hasUaIdFilter = filter.selectedUaIds && filter.selectedUaIds.length > 0;\n        let uaAllowedMask = null;\n        if (hasUaCatFilter || hasUaIdFilter) {\n            uaAllowedMask = new Uint8Array(this.dicts.userAgents.length);\n            const catSet = hasUaCatFilter ? new Set(filter.selectedUaCategories) : null;\n            const idSet = hasUaIdFilter ? new Set(filter.selectedUaIds) : null;\n            for (let i = 0; i < this.dicts.userAgents.length; i++) {\n                const cMatch = catSet ? catSet.has(this.dicts.userAgents[i].category) : true;\n                const iMatch = idSet ? idSet.has(i) : true;\n                if (cMatch && iMatch) {\n                    uaAllowedMask[i] = 1;\n                }\n            }\n        }\n        const refMapping = this.getRefererDepthMapping(filter.refererDepth);\n        const refIdToGroup = refMapping.refererIdToGroupId;\n        const numRefGroups = refMapping.groupLabels.length;\n        const hasRefFilter = filter.selectedRefererKeys && filter.selectedRefererKeys.length > 0;\n        const hasTagIdFilter = filter.selectedTagIds && filter.selectedTagIds.length > 0;\n        const tagFilterKeys = filter.tagFilterKeys || [];\n        let refIdAllowedMask = null;\n        if (hasRefFilter || hasTagIdFilter) {\n            const numReferers = this.dicts.referers.length;\n            let selectedRefMask = null;\n            if (hasRefFilter) {\n                selectedRefMask = new Uint8Array(numReferers);\n                for (const key of filter.selectedRefererKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedRefMask[r] = 1;\n                    }\n                }\n            }\n            let selectedTagMask = null;\n            if (hasTagIdFilter) {\n                selectedTagMask = new Uint8Array(numReferers);\n                for (const key of tagFilterKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedTagMask[r] = 1;\n                    }\n                }\n            }\n            if (selectedRefMask && selectedTagMask) {\n                refIdAllowedMask = new Uint8Array(numReferers);\n                for (let r = 0; r < numReferers; r++) {\n                    if (selectedRefMask[r] === 1 && selectedTagMask[r] === 1) {\n                        refIdAllowedMask[r] = 1;\n                    }\n                }\n            }\n            else {\n                refIdAllowedMask = selectedRefMask || selectedTagMask;\n            }\n        }\n        const hasStatusFilter = filter.selectedStatuses && filter.selectedStatuses.length > 0;\n        let statusIdxAllowedMask = null;\n        if (hasStatusFilter) {\n            statusIdxAllowedMask = new Uint8Array(this.dicts.statuses.length);\n            const stSet = new Set(filter.selectedStatuses);\n            for (let s = 0; s < this.dicts.statuses.length; s++) {\n                const code = this.dicts.statuses[s];\n                const cls = Math.floor(code / 100);\n                if (stSet.has(code) || stSet.has(cls)) {\n                    statusIdxAllowedMask[s] = 1;\n                }\n            }\n        }\n        // Reset accumulation buffers\n        const useServiceRollup = filter.uriMode === 'service';\n        if (useServiceRollup) {\n            this.serviceCounts.fill(0);\n            this.serviceBytes.fill(0);\n            this.serviceTimes.fill(0);\n        }\n        else {\n            this.uriCounts.fill(0);\n            this.uriBytes.fill(0);\n            this.uriTimes.fill(0);\n        }\n        this.uaCounts.fill(0);\n        this.uaBytes.fill(0);\n        this.uaTimes.fill(0);\n        const hasTaggedKeys = filter.taggedRefererKeys && filter.taggedRefererKeys.length > 0;\n        if (hasTaggedKeys) {\n            this.refererCounts.fill(0);\n            this.refererBytes.fill(0);\n            this.refererTimes.fill(0);\n        }\n        const refGroupCounts = new Float64Array(numRefGroups);\n        const refGroupBytes = new Float64Array(numRefGroups);\n        const refGroupTimes = new Float64Array(numRefGroups);\n        const hourCounts = new Float64Array(numHours);\n        const hourBytes = new Float64Array(numHours);\n        const hourTimes = new Float64Array(numHours);\n        const hourOfDayHistogram = new Float64Array(24);\n        const dayOfWeekHistogram = new Float64Array(7);\n        const statusCounts = new Float64Array(this.dicts.statuses.length);\n        const statusBytes = new Float64Array(this.dicts.statuses.length);\n        let totalRequests = 0;\n        let totalBytes = 0;\n        let totalTimeMs = 0;\n        let matchedTuples = 0;\n        // Binary search for starting tuple row since colHourIdx is sorted ascending\n        const colHourIdx = this.colHourIdx;\n        const rowCount = this.rowCount;\n        let lo = 0;\n        let hi = rowCount - 1;\n        let startRow = 0;\n        while (lo <= hi) {\n            const mid = (lo + hi) >>> 1;\n            if (colHourIdx[mid] < startHour) {\n                lo = mid + 1;\n            }\n            else {\n                startRow = mid;\n                hi = mid - 1;\n            }\n        }\n        const colFlags = this.colFlags;\n        const colStatusIdx = this.colStatusIdx;\n        const colUriId = this.colUriId;\n        const colUaId = this.colUaId;\n        const colRefererId = this.colRefererId;\n        const colCount = this.colCount;\n        const colTotalBytes = this.colTotalBytes;\n        const colTotalTime = this.colTotalTime;\n        const uriToServiceId = this.uriToServiceId;\n        const tzLookup = this.getTimeZoneLookup(filter.displayTimeZone);\n        const hourOfDayByHourIdx = tzLookup.hourOfDay;\n        const dayOfWeekByHourIdx = tzLookup.dayOfWeek;\n        const compiledRules = filter.ruleGroups && filter.ruleGroups.length > 0\n            ? this.compileRuleGroups(filter.ruleGroups, filter.refererTags || [])\n            : [];\n        const hasCompiledRules = compiledRules.length > 0;\n        let simBlockedRequests = 0;\n        let simBlockedBytes = 0;\n        for (let i = startRow; i < rowCount; i++) {\n            const h = colHourIdx[i];\n            if (h > endHour) {\n                break;\n            }\n            if (excludeHealth && (colFlags[i] & 1) !== 0) {\n                continue;\n            }\n            const stIdx = colStatusIdx[i];\n            if (statusIdxAllowedMask !== null && statusIdxAllowedMask[stIdx] === 0) {\n                continue;\n            }\n            const uId = colUriId[i];\n            if (uriAllowedMask !== null && uriAllowedMask[uId] === 0) {\n                continue;\n            }\n            const aId = colUaId[i];\n            if (uaAllowedMask !== null && uaAllowedMask[aId] === 0) {\n                continue;\n            }\n            const rId = colRefererId[i];\n            if (refIdAllowedMask !== null && refIdAllowedMask[rId] === 0) {\n                continue;\n            }\n            const rGroup = refIdToGroup[rId];\n            const c = colCount[i];\n            const b = colTotalBytes[i];\n            const t = colTotalTime[i];\n            matchedTuples++;\n            totalRequests += c;\n            totalBytes += b;\n            totalTimeMs += t;\n            if (hasCompiledRules) {\n                const isHealthTuple = (colFlags[i] & 1) !== 0;\n                for (let gIdx = 0; gIdx < compiledRules.length; gIdx++) {\n                    const cg = compiledRules[gIdx];\n                    if (cg.exemptHealthChecks && isHealthTuple) {\n                        continue;\n                    }\n                    if (cg.unconditionalBlockUriMask !== null && cg.unconditionalBlockUriMask[uId] === 1) {\n                        if (cg.explicitAllowUaOverrideMask === null || cg.explicitAllowUaOverrideMask[aId] === 0) {\n                            cg.matchedScopeRequests += c;\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                    }\n                    if (cg.scopeUriMask === null || cg.scopeUriMask[uId] === 1) {\n                        cg.matchedScopeRequests += c;\n                        if ((cg.blockedUaMask !== null && cg.blockedUaMask[aId] === 1) ||\n                            (cg.blockedRefMask !== null && cg.blockedRefMask[rId] === 1)) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.allowedRefMask !== null && cg.allowedRefMask[rId] === 0) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.allowedUaMask !== null && cg.allowedUaMask[aId] === 0) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.isPureAllowEndpointRule) {\n                            break;\n                        }\n                    }\n                }\n            }\n            hourCounts[h] += c;\n            hourBytes[h] += b;\n            hourTimes[h] += t;\n            hourOfDayHistogram[hourOfDayByHourIdx[h]] += c;\n            dayOfWeekHistogram[dayOfWeekByHourIdx[h]] += c;\n            statusCounts[stIdx] += c;\n            statusBytes[stIdx] += b;\n            if (useServiceRollup) {\n                const sId = uriToServiceId[uId];\n                this.serviceCounts[sId] += c;\n                this.serviceBytes[sId] += b;\n                this.serviceTimes[sId] += t;\n            }\n            else {\n                this.uriCounts[uId] += c;\n                this.uriBytes[uId] += b;\n                this.uriTimes[uId] += t;\n            }\n            this.uaCounts[aId] += c;\n            this.uaBytes[aId] += b;\n            this.uaTimes[aId] += t;\n            refGroupCounts[rGroup] += c;\n            refGroupBytes[rGroup] += b;\n            refGroupTimes[rGroup] += t;\n            if (hasTaggedKeys) {\n                this.refererCounts[rId] += c;\n                this.refererBytes[rId] += b;\n                this.refererTimes[rId] += t;\n            }\n        }\n        // Build Time Series (hourly if <= 14 days / 336 hours, otherwise daily)\n        const spanHours = endHour - startHour + 1;\n        const timeGranularity = spanHours <= 336 ? 'hour' : 'day';\n        const timeSeries = [];\n        if (timeGranularity === 'hour') {\n            for (let h = startHour; h <= endHour; h++) {\n                const c = hourCounts[h];\n                timeSeries.push({\n                    hourIdx: h,\n                    label: tzLookup.hourLabels[h],\n                    count: c,\n                    bytes: hourBytes[h],\n                    avgTimeMs: c > 0 ? hourTimes[h] / c : 0,\n                });\n            }\n        }\n        else {\n            const dayMap = new Map();\n            for (let h = startHour; h <= endHour; h++) {\n                const dayKey = tzLookup.dayKeys[h];\n                let bucket = dayMap.get(dayKey);\n                if (!bucket) {\n                    bucket = { firstHourIdx: h, count: 0, bytes: 0, time: 0 };\n                    dayMap.set(dayKey, bucket);\n                }\n                bucket.count += hourCounts[h];\n                bucket.bytes += hourBytes[h];\n                bucket.time += hourTimes[h];\n            }\n            for (const [dayKey, b] of dayMap.entries()) {\n                timeSeries.push({\n                    hourIdx: b.firstHourIdx,\n                    label: dayKey,\n                    count: b.count,\n                    bytes: b.bytes,\n                    avgTimeMs: b.count > 0 ? b.time / b.count : 0,\n                });\n            }\n        }\n        // Build Status Breakdown\n        const statusBreakdown = [];\n        for (let s = 0; s < this.dicts.statuses.length; s++) {\n            const c = statusCounts[s];\n            if (c > 0) {\n                statusBreakdown.push({\n                    status: this.dicts.statuses[s],\n                    count: c,\n                    bytes: statusBytes[s],\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                });\n            }\n        }\n        statusBreakdown.sort((a, b) => b.count - a.count);\n        // Build URI / Service Facet Rows\n        const uriSearchLower = uriSearch.trim().toLowerCase();\n        const uriRowsAll = [];\n        let totalDistinctUris = 0;\n        if (useServiceRollup) {\n            const selectedSet = new Set(filter.selectedServiceIds);\n            for (let sId = 0; sId < this.dicts.services.length; sId++) {\n                const c = this.serviceCounts[sId];\n                if (c <= 0 && !selectedSet.has(sId))\n                    continue;\n                totalDistinctUris++;\n                const srv = this.dicts.services[sId];\n                if (uriSearchLower && !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: sId,\n                    label: srv.label,\n                    sublabel: srv.serviceType,\n                    category: srv.folder || srv.serviceType,\n                    count: c,\n                    bytes: this.serviceBytes[sId],\n                    totalTimeMs: this.serviceTimes[sId],\n                    avgTimeMs: c > 0 ? this.serviceTimes[sId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(sId),\n                });\n            }\n        }\n        else {\n            const selectedSet = new Set(filter.selectedUriIds);\n            for (let uId = 0; uId < this.dicts.uris.length; uId++) {\n                const c = this.uriCounts[uId];\n                if (c <= 0 && !selectedSet.has(uId))\n                    continue;\n                totalDistinctUris++;\n                const u = this.dicts.uris[uId];\n                const srv = this.dicts.services[u.serviceId];\n                if (uriSearchLower &&\n                    !u.stem.toLowerCase().includes(uriSearchLower) &&\n                    !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: uId,\n                    label: u.stem,\n                    sublabel: `${srv.label} • ${u.operation}`,\n                    category: u.operation,\n                    count: c,\n                    bytes: this.uriBytes[uId],\n                    totalTimeMs: this.uriTimes[uId],\n                    avgTimeMs: c > 0 ? this.uriTimes[uId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(uId),\n                });\n            }\n        }\n        uriRowsAll.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const uriRows = uriRowsAll.slice(0, topNLimit);\n        // Build User-Agent Facet Rows\n        const uaSearchLower = uaSearch.trim().toLowerCase();\n        const uaRows = [];\n        let totalDistinctUas = 0;\n        const selectedUaIdSet = new Set(filter.selectedUaIds);\n        const selectedUaCatSet = new Set(filter.selectedUaCategories);\n        for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n            if (this.uaCounts[aId] > 0)\n                totalDistinctUas++;\n        }\n        if (filter.uaMode === 'category') {\n            const catGroups = new Map();\n            for (const cat of ALL_UA_CATEGORIES) {\n                catGroups.set(cat, { count: 0, bytes: 0, time: 0, children: [] });\n            }\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower) &&\n                    !UA_CATEGORY_LABELS[ua.category].toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                const grp = catGroups.get(ua.category);\n                grp.count += c;\n                grp.bytes += this.uaBytes[aId];\n                grp.time += this.uaTimes[aId];\n                grp.children.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: ua.family,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            for (const cat of ALL_UA_CATEGORIES) {\n                const grp = catGroups.get(cat);\n                const isCatSelected = selectedUaCatSet.has(cat);\n                if (grp.count <= 0 && !isCatSelected && grp.children.length === 0)\n                    continue;\n                grp.children.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n                const totalChildrenCount = grp.children.length;\n                const topChildren = grp.children.slice(0, 50);\n                uaRows.push({\n                    key: cat,\n                    label: UA_CATEGORY_LABELS[cat],\n                    sublabel: `${totalChildrenCount.toLocaleString()} distinct strings`,\n                    category: cat,\n                    count: grp.count,\n                    bytes: grp.bytes,\n                    totalTimeMs: grp.time,\n                    avgTimeMs: grp.count > 0 ? grp.time / grp.count : 0,\n                    percent: totalRequests > 0 ? (grp.count / totalRequests) * 100 : 0,\n                    isSelected: isCatSelected,\n                    children: topChildren,\n                });\n            }\n            uaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        }\n        else {\n            const allRawUaRows = [];\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                allRawUaRows.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: `${UA_CATEGORY_LABELS[ua.category]} • ${ua.family}`,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            allRawUaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n            uaRows.push(...allRawUaRows.slice(0, topNLimit));\n        }\n        // Build Referer Facet Rows at active depth\n        const refSearchLower = refererSearch.trim().toLowerCase();\n        const selectedRefSet = new Set(filter.selectedRefererKeys);\n        const allRefRows = [];\n        let totalDistinctReferers = 0;\n        for (let gId = 0; gId < numRefGroups; gId++) {\n            const c = refGroupCounts[gId];\n            const label = refMapping.groupLabels[gId];\n            const isSel = selectedRefSet.has(label);\n            if (c <= 0 && !isSel)\n                continue;\n            totalDistinctReferers++;\n            if (refSearchLower && !label.toLowerCase().includes(refSearchLower)) {\n                continue;\n            }\n            allRefRows.push({\n                key: label,\n                label,\n                count: c,\n                bytes: refGroupBytes[gId],\n                totalTimeMs: refGroupTimes[gId],\n                avgTimeMs: c > 0 ? refGroupTimes[gId] / c : 0,\n                percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                isSelected: isSel,\n            });\n        }\n        allRefRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const refererRows = allRefRows.slice(0, topNLimit);\n        // Build exact metrics lookup for tagged referers and their active-depth matches\n        const refererMetricsByKey = {};\n        for (const r of refererRows) {\n            const k = String(r.key);\n            refererMetricsByKey[k] = {\n                key: k,\n                count: r.count,\n                bytes: r.bytes,\n                totalTimeMs: r.totalTimeMs,\n                avgTimeMs: r.avgTimeMs,\n                percent: r.percent,\n            };\n        }\n        if (hasTaggedKeys && filter.taggedRefererKeys) {\n            const numReferers = this.dicts.referers.length;\n            for (const targetKey of filter.taggedRefererKeys) {\n                const mask = this.getRefererTargetMask(targetKey);\n                let c = 0;\n                let b = 0;\n                let t = 0;\n                for (let r = 0; r < numReferers; r++) {\n                    if (mask[r] === 1) {\n                        c += this.refererCounts[r];\n                        b += this.refererBytes[r];\n                        t += this.refererTimes[r];\n                    }\n                }\n                const summary = {\n                    key: targetKey,\n                    count: c,\n                    bytes: b,\n                    totalTimeMs: t,\n                    avgTimeMs: c > 0 ? t / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                };\n                refererMetricsByKey[targetKey] = summary;\n                refererMetricsByKey[normalizeRefererKeyWorker(targetKey)] = summary;\n            }\n            // Also include active-depth group rows that match any tagged referer key even if outside topNLimit\n            const normalizedTargets = filter.taggedRefererKeys.map(normalizeRefererKeyWorker);\n            for (let gId = 0; gId < numRefGroups; gId++) {\n                const c = refGroupCounts[gId];\n                if (c <= 0)\n                    continue;\n                const label = refMapping.groupLabels[gId];\n                if (refererMetricsByKey[label])\n                    continue;\n                for (const targ of normalizedTargets) {\n                    if (doesRefererKeyMatchTarget(label, targ)) {\n                        const b = refGroupBytes[gId];\n                        const t = refGroupTimes[gId];\n                        refererMetricsByKey[label] = {\n                            key: label,\n                            count: c,\n                            bytes: b,\n                            totalTimeMs: t,\n                            avgTimeMs: c > 0 ? t / c : 0,\n                            percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                        };\n                        break;\n                    }\n                }\n            }\n        }\n        let ruleImpact;\n        if (filter.ruleGroups) {\n            const byGroupId = {};\n            for (const g of filter.ruleGroups) {\n                byGroupId[g.id] = {\n                    blockedRequests: 0,\n                    blockedBytes: 0,\n                    matchedScopeRequests: 0,\n                };\n            }\n            for (const cg of compiledRules) {\n                byGroupId[cg.id] = {\n                    blockedRequests: cg.blockedRequests,\n                    blockedBytes: cg.blockedBytes,\n                    matchedScopeRequests: cg.matchedScopeRequests,\n                };\n            }\n            ruleImpact = {\n                totalEvaluatedRequests: totalRequests,\n                totalEvaluatedBytes: totalBytes,\n                blockedRequests: simBlockedRequests,\n                blockedBytes: simBlockedBytes,\n                blockedPercent: totalRequests > 0 ? (simBlockedRequests / totalRequests) * 100 : 0,\n                allowedRequests: Math.max(0, totalRequests - simBlockedRequests),\n                allowedBytes: Math.max(0, totalBytes - simBlockedBytes),\n                byGroupId,\n            };\n        }\n        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        return {\n            totalRequests,\n            totalBytes,\n            totalTimeMs,\n            avgTimeMs: totalRequests > 0 ? totalTimeMs / totalRequests : 0,\n            matchedTuples,\n            queryElapsedMs: Math.round((t1 - t0) * 100) / 100,\n            timeGranularity,\n            timeSeries,\n            hourOfDayHistogram: Array.from(hourOfDayHistogram),\n            dayOfWeekHistogram: Array.from(dayOfWeekHistogram),\n            statusBreakdown,\n            uriRows,\n            uaRows,\n            refererRows,\n            refererMetricsByKey,\n            ruleImpact,\n            totalDistinctUris,\n            totalDistinctUas,\n            totalDistinctReferers,\n        };\n    }\n    /**\n     * Evaluates a set of `RewriteRuleGroup` definitions against the active `FilterState`\n     * and returns the simulated traffic impact (`RuleImpactSummary`).\n     */\n    evaluateRuleGroupsImpact(filter, groups, tags = []) {\n        const res = this.executeQuery({\n            ...filter,\n            ruleGroups: [...groups],\n            refererTags: [...tags],\n        });\n        return (res.ruleImpact || {\n            totalEvaluatedRequests: res.totalRequests,\n            totalEvaluatedBytes: res.totalBytes,\n            blockedRequests: 0,\n            blockedBytes: 0,\n            blockedPercent: 0,\n            allowedRequests: res.totalRequests,\n            allowedBytes: res.totalBytes,\n            byGroupId: {},\n        });\n    }\n    compileRuleGroups(groups, allTags) {\n        const compiled = [];\n        const numUris = this.dicts.uris.length;\n        const numUas = this.dicts.userAgents.length;\n        const numReferers = this.dicts.referers.length;\n        const tagMap = new Map();\n        for (const t of allTags) {\n            tagMap.set(t.id, t);\n        }\n        for (const group of groups) {\n            if (!group.enabled)\n                continue;\n            const totalItems = group.services.length +\n                group.uris.length +\n                group.userAgents.length +\n                group.referers.length +\n                group.refererTags.length;\n            if (totalItems === 0)\n                continue;\n            const allowedServices = group.services.filter((s) => s.decision === 'allow');\n            const blockedServices = group.services.filter((s) => s.decision === 'block');\n            const allowedUris = group.uris.filter((u) => u.decision === 'allow');\n            const blockedUris = group.uris.filter((u) => u.decision === 'block');\n            const allowedUas = group.userAgents.filter((u) => u.decision === 'allow');\n            const blockedUas = group.userAgents.filter((u) => u.decision === 'block');\n            const allowedRefKeys = [];\n            const blockedRefKeys = [];\n            for (const r of group.referers) {\n                if (r.decision === 'allow')\n                    allowedRefKeys.push(r.key);\n                else\n                    blockedRefKeys.push(r.key);\n            }\n            for (const rt of group.refererTags) {\n                const tagObj = tagMap.get(rt.tagId) ||\n                    allTags.find((t) => t.name.toLowerCase() === rt.tagName.toLowerCase());\n                if (!tagObj)\n                    continue;\n                for (const item of tagObj.items) {\n                    if (rt.decision === 'allow')\n                        allowedRefKeys.push(item.key);\n                    else\n                        blockedRefKeys.push(item.key);\n                }\n            }\n            const hasUaOrRefConditions = allowedUas.length > 0 ||\n                blockedUas.length > 0 ||\n                allowedRefKeys.length > 0 ||\n                blockedRefKeys.length > 0;\n            const hasAllowedScope = allowedServices.length > 0 || allowedUris.length > 0;\n            const hasBlockedScope = blockedServices.length > 0 || blockedUris.length > 0;\n            const buildUriMask = (srvList, uriList) => {\n                const mask = new Uint8Array(numUris);\n                const srvSet = new Set(srvList.map((s) => s.serviceId));\n                const uriSet = new Set(uriList.map((u) => u.uriId));\n                for (let u = 0; u < numUris; u++) {\n                    if (uriSet.has(u) || srvSet.has(this.uriToServiceId[u])) {\n                        mask[u] = 1;\n                    }\n                }\n                return mask;\n            };\n            let unconditionalBlockUriMask = null;\n            if (hasBlockedScope && (!hasUaOrRefConditions || hasAllowedScope)) {\n                unconditionalBlockUriMask = buildUriMask(blockedServices, blockedUris);\n            }\n            let scopeUriMask = null;\n            if (hasAllowedScope) {\n                scopeUriMask = buildUriMask(allowedServices, allowedUris);\n            }\n            else if (hasBlockedScope && hasUaOrRefConditions) {\n                scopeUriMask = buildUriMask(blockedServices, blockedUris);\n            }\n            const buildUaMask = (uaList) => {\n                const mask = new Uint8Array(numUas);\n                const catSet = new Set();\n                const idSet = new Set();\n                const labelLowerSet = new Set();\n                for (const item of uaList) {\n                    if (item.kind === 'category' && item.category) {\n                        catSet.add(item.category);\n                    }\n                    else {\n                        if (typeof item.uaId === 'number') {\n                            idSet.add(item.uaId);\n                        }\n                        if (item.label) {\n                            labelLowerSet.add(item.label.trim().toLowerCase());\n                        }\n                    }\n                }\n                for (let a = 0; a < numUas; a++) {\n                    const entry = this.dicts.userAgents[a];\n                    if (idSet.has(a) ||\n                        catSet.has(entry.category) ||\n                        labelLowerSet.has(entry.display.toLowerCase()) ||\n                        labelLowerSet.has(entry.raw.toLowerCase())) {\n                        mask[a] = 1;\n                    }\n                }\n                return mask;\n            };\n            const explicitAllowUaOverrideMask = allowedUas.length > 0 ? buildUaMask(allowedUas) : null;\n            let blockedUaMask = null;\n            if (blockedUas.length > 0) {\n                blockedUaMask = buildUaMask(blockedUas);\n                // Explicit raw UA allow overrides a category block\n                const rawAllowedUas = allowedUas.filter((u) => u.kind === 'raw');\n                if (rawAllowedUas.length > 0) {\n                    const rawAllowMask = buildUaMask(rawAllowedUas);\n                    for (let a = 0; a < numUas; a++) {\n                        if (rawAllowMask[a] === 1) {\n                            blockedUaMask[a] = 0;\n                        }\n                    }\n                }\n            }\n            const allowedUaMask = allowedUas.length > 0 ? explicitAllowUaOverrideMask : null;\n            let allowedRefMask = null;\n            if (allowedRefKeys.length > 0) {\n                allowedRefMask = new Uint8Array(numReferers);\n                for (const k of allowedRefKeys) {\n                    const m = this.getRefererTargetMask(k);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            allowedRefMask[r] = 1;\n                    }\n                }\n                if (group.allowEmptyReferer) {\n                    const directMask = this.getRefererTargetMask('(Direct / None)');\n                    for (let r = 0; r < numReferers; r++) {\n                        if (directMask[r] === 1)\n                            allowedRefMask[r] = 1;\n                    }\n                }\n            }\n            let blockedRefMask = null;\n            if (blockedRefKeys.length > 0) {\n                blockedRefMask = new Uint8Array(numReferers);\n                for (const k of blockedRefKeys) {\n                    const m = this.getRefererTargetMask(k);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            blockedRefMask[r] = 1;\n                    }\n                }\n            }\n            compiled.push({\n                id: group.id,\n                exemptHealthChecks: Boolean(group.exemptHealthChecks),\n                unconditionalBlockUriMask,\n                explicitAllowUaOverrideMask,\n                scopeUriMask,\n                blockedUaMask,\n                allowedUaMask,\n                blockedRefMask,\n                allowedRefMask,\n                isPureAllowEndpointRule: hasAllowedScope && !hasUaOrRefConditions,\n                blockedRequests: 0,\n                blockedBytes: 0,\n                matchedScopeRequests: 0,\n            });\n        }\n        return compiled;\n    }\n}\nexports.CubeQueryEngine = CubeQueryEngine;\nfunction normalizeRefererKeyWorker(value) {\n    const trimmed = (value || '').trim();\n    if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === '(direct / none)') {\n        return '(direct / none)';\n    }\n    return trimmed.toLowerCase();\n}\nfunction extractHostWorker(refererKeyOrUrl) {\n    const norm = normalizeRefererKeyWorker(refererKeyOrUrl);\n    if (norm === '(direct / none)')\n        return norm;\n    let working = norm;\n    const schemeMatch = working.match(/^[a-z][a-z0-9+.-]*:\\/\\/(.*)$/i);\n    if (schemeMatch) {\n        working = schemeMatch[1];\n    }\n    else if (working.startsWith('//')) {\n        working = working.slice(2);\n    }\n    const slashIdx = working.search(/[/?#]/);\n    let hostPort = slashIdx >= 0 ? working.slice(0, slashIdx) : working;\n    const atIdx = hostPort.lastIndexOf('@');\n    if (atIdx >= 0)\n        hostPort = hostPort.slice(atIdx + 1);\n    if (!hostPort.startsWith('[')) {\n        const colonIdx = hostPort.indexOf(':');\n        if (colonIdx >= 0)\n            hostPort = hostPort.slice(0, colonIdx);\n    }\n    hostPort = hostPort.replace(/\\.+$/, '').trim();\n    if (hostPort.startsWith('www.') && hostPort.length > 4) {\n        hostPort = hostPort.slice(4);\n    }\n    return hostPort || '(direct / none)';\n}\nfunction isIpLiteralWorker(host) {\n    return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(host) || host.startsWith('[') || host.includes(':');\n}\nfunction doesRefererKeyMatchTarget(candidate, target) {\n    const candNorm = normalizeRefererKeyWorker(candidate);\n    const targNorm = normalizeRefererKeyWorker(target);\n    if (!candNorm || !targNorm)\n        return false;\n    if (candNorm === targNorm)\n        return true;\n    if (candNorm === '(direct / none)' || targNorm === '(direct / none)')\n        return false;\n    const targetIsFullUrl = targNorm.includes('://') || targNorm.includes('/');\n    if (targetIsFullUrl) {\n        if (candNorm.startsWith(targNorm)) {\n            const nextChar = candNorm.charAt(targNorm.length);\n            if (targNorm.endsWith('/') || nextChar === '/' || nextChar === '?' || nextChar === '#') {\n                return true;\n            }\n        }\n        return false;\n    }\n    const targHost = extractHostWorker(targNorm);\n    const candHost = extractHostWorker(candNorm);\n    if (candHost === targHost)\n        return true;\n    if (!isIpLiteralWorker(targHost) && !isIpLiteralWorker(candHost)) {\n        if (candHost.endsWith('.' + targHost))\n            return true;\n    }\n    return false;\n}\nfunction sliceRefererAtDepth(entry, depth) {\n    if (depth === -1) {\n        return entry.raw === '-' ? '(Direct / None)' : entry.raw;\n    }\n    if (depth === 0 || entry.isIpOrSpecial) {\n        return entry.host;\n    }\n    const count = Math.min(Math.max(1, depth), entry.revLabels.length);\n    const sliced = [];\n    for (let i = count - 1; i >= 0; i--) {\n        sliced.push(entry.revLabels[i]);\n    }\n    return sliced.join('.');\n}\n// Browser Web Worker message loop (active only when running inside a Web Worker)\nconst isBrowserWorker = typeof self !== 'undefined' &&\n    typeof self.postMessage === 'function' &&\n    typeof window === 'undefined';\nif (isBrowserWorker) {\n    let engine = null;\n    const workerSelf = self;\n    workerSelf.onmessage = async (ev) => {\n        const msg = ev.data;\n        if (!msg || typeof msg.type !== 'string')\n            return;\n        try {\n            if (msg.type === 'INIT') {\n                const baseCandidates = ['/data', '../data', './data'];\n                let dicts = null;\n                let cubeBuffer = null;\n                let lastErr = '';\n                for (const base of baseCandidates) {\n                    try {\n                        const [dictRes, cubeRes] = await Promise.all([\n                            fetch(`${base}/dictionaries.json`),\n                            fetch(`${base}/cube.bin`),\n                        ]);\n                        if (dictRes.ok && cubeRes.ok) {\n                            [dicts, cubeBuffer] = await Promise.all([\n                                dictRes.json(),\n                                cubeRes.arrayBuffer(),\n                            ]);\n                            break;\n                        }\n                        lastErr = `HTTP ${dictRes.status}/${cubeRes.status} at ${base}`;\n                    }\n                    catch (e) {\n                        lastErr = e instanceof Error ? e.message : String(e);\n                    }\n                }\n                if (!dicts || !cubeBuffer) {\n                    workerSelf.postMessage({\n                        type: 'NEED_LOCAL_FILES',\n                        reason: lastErr || 'Unable to fetch data files automatically (e.g. opened via file://).',\n                    });\n                    return;\n                }\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                });\n            }\n            else if (msg.type === 'INIT_FROM_BUFFERS') {\n                const dicts = msg.dicts;\n                const cubeBuffer = msg.cubeBuffer;\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                });\n            }\n            else if (msg.type === 'QUERY') {\n                if (!engine) {\n                    throw new Error('CubeQueryEngine is not initialized yet.');\n                }\n                const result = engine.executeQuery(msg.filter, msg.topNLimit || 150, msg.uriSearch || '', msg.uaSearch || '', msg.refererSearch || '');\n                workerSelf.postMessage({\n                    type: 'QUERY_RESULT',\n                    requestId: msg.requestId,\n                    result,\n                });\n            }\n        }\n        catch (err) {\n            workerSelf.postMessage({\n                type: 'ERROR',\n                error: err instanceof Error ? err.message : String(err),\n            });\n        }\n    };\n}\n";
   const __modules = {};
   const __cache = {};
   function __require(name) {
@@ -1143,6 +1143,1211 @@ function buildTagsCsv(rows) {
 }
 
   };
+  __modules["ruleBuilder"] = function(exports, require, module) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.RewriteRuleStore = exports.UA_CATEGORY_IIS_REGEX = exports.RULE_STORAGE_KEY = void 0;
+exports.escapeRegexLiteral = escapeRegexLiteral;
+exports.escapeXmlAttr = escapeXmlAttr;
+exports.sanitizeXmlComment = sanitizeXmlComment;
+exports.expandRefererKeyToBasePattern = expandRefererKeyToBasePattern;
+exports.expandRefererKeysToBasePatterns = expandRefererKeysToBasePatterns;
+exports.expandRefererTagToBasePatterns = expandRefererTagToBasePatterns;
+exports.buildCombinedRefererAndOriginRegex = buildCombinedRefererAndOriginRegex;
+exports.buildServiceUriRegex = buildServiceUriRegex;
+exports.buildUriStemRegex = buildUriStemRegex;
+exports.buildCombinedScopeUriRegex = buildCombinedScopeUriRegex;
+exports.buildUserAgentTargetRegex = buildUserAgentTargetRegex;
+exports.buildCombinedUserAgentRegex = buildCombinedUserAgentRegex;
+exports.resolveGroupRefererPatternsByMode = resolveGroupRefererPatternsByMode;
+exports.generateIisRewriteXml = generateIisRewriteXml;
+exports.formatRefererHeaderModeLabel = formatRefererHeaderModeLabel;
+exports.generatePolicySummaryMarkdown = generatePolicySummaryMarkdown;
+const tags_1 = require("./tags");
+const UA_CATEGORY_LABELS = {
+    browser: 'Typical Browser',
+    gis: 'GIS Client',
+    monitoring: 'Monitoring / Health Check',
+    bot_script: 'Bots / Scripts',
+};
+/**
+ * Browser localStorage key used to persist user-created IIS URL Rewrite Rule Groups.
+ */
+exports.RULE_STORAGE_KEY = 'iis_log_viewer_rewrite_rules_v1';
+/**
+ * Escapes characters that have special meaning in regular expressions.
+ */
+function escapeRegexLiteral(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+/**
+ * Escapes special characters for safe inclusion in XML attribute values and comments.
+ */
+function escapeXmlAttr(value) {
+    return (value || '')
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+/**
+ * Sanitizes text for inclusion inside an XML `<!-- ... -->` comment (prevents `--`).
+ */
+function sanitizeXmlComment(text) {
+    return (text || '').replace(/--+/g, '-').trim();
+}
+/**
+ * Checks whether a hostname is an IPv4 or IPv6 literal.
+ */
+function isIpHost(host) {
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        return true;
+    }
+    return host.startsWith('[') || host.includes(':');
+}
+/**
+ * Expands any referer rollup key, hostname, or full URL (e.g. `conservation.ca.gov`,
+ * `https://maps.conservation.ca.gov/viewer/index.html?id=1`, `http://32.185.201.223/app`)
+ * into its canonical base URL (`https://conservation.ca.gov`) and IIS regular expressions
+ * for `{HTTP_REFERER}` and `{HTTP_ORIGIN}`.
+ */
+function expandRefererKeyToBasePattern(refererKeyOrUrl) {
+    const norm = (0, tags_1.normalizeRefererKey)(refererKeyOrUrl);
+    if (norm === '(direct / none)' || norm === '-') {
+        return {
+            sourceKey: refererKeyOrUrl,
+            isDirectEmpty: true,
+            baseHost: '',
+            baseUrl: '(Direct / Empty Referer)',
+            isIpLiteral: false,
+            hostRegexFragment: '^(-|)$',
+            refererRegex: '^(-|)$',
+            originRegex: '^(-|)$',
+        };
+    }
+    const baseHost = (0, tags_1.extractCandidateHost)(norm);
+    if (!baseHost || baseHost === '(direct / none)') {
+        return {
+            sourceKey: refererKeyOrUrl,
+            isDirectEmpty: true,
+            baseHost: '',
+            baseUrl: '(Direct / Empty Referer)',
+            isIpLiteral: false,
+            hostRegexFragment: '^(-|)$',
+            refererRegex: '^(-|)$',
+            originRegex: '^(-|)$',
+        };
+    }
+    const ipLiteral = isIpHost(baseHost);
+    const escapedHost = escapeRegexLiteral(baseHost);
+    // Non-IP domains match both the base domain and any subdomain prefix (e.g. *.conservation.ca.gov)
+    const hostRegexFragment = ipLiteral
+        ? escapedHost
+        : `([a-z0-9-]+\\.)*${escapedHost}`;
+    // Preserve http:// display for explicit http:// IP literals; otherwise canonicalize to https://<baseHost>
+    const explicitHttpIp = ipLiteral && norm.startsWith('http://');
+    const baseUrl = `${explicitHttpIp ? 'http' : 'https'}://${baseHost}`;
+    return {
+        sourceKey: refererKeyOrUrl,
+        isDirectEmpty: false,
+        baseHost,
+        baseUrl,
+        isIpLiteral: ipLiteral,
+        hostRegexFragment,
+        refererRegex: `^https?://${hostRegexFragment}(:[0-9]+)?(/.*|$)`,
+        originRegex: `^https?://${hostRegexFragment}(:[0-9]+)?$`,
+    };
+}
+/**
+ * Expands a list of referer keys (or a `RefererTag`'s items) into deduplicated
+ * canonical base-URL patterns. If both a parent domain (e.g. `conservation.ca.gov`)
+ * and one of its subdomains (e.g. `https://maps.conservation.ca.gov/app`) are present,
+ * the parent domain's base pattern already covers the subdomain and is deduplicated.
+ */
+function expandRefererKeysToBasePatterns(keys) {
+    const rawExpanded = keys.map((k) => expandRefererKeyToBasePattern(k));
+    const uniqueByHost = [];
+    const seenHosts = new Set();
+    let hasDirect = false;
+    for (const item of rawExpanded) {
+        if (item.isDirectEmpty) {
+            if (!hasDirect) {
+                hasDirect = true;
+                uniqueByHost.push(item);
+            }
+            continue;
+        }
+        if (!seenHosts.has(item.baseHost)) {
+            seenHosts.add(item.baseHost);
+            uniqueByHost.push(item);
+        }
+    }
+    // Deduplicate child subdomains when a parent domain is already present in the same set
+    const deduplicated = [];
+    for (const candidate of uniqueByHost) {
+        if (candidate.isDirectEmpty || candidate.isIpLiteral) {
+            deduplicated.push(candidate);
+            continue;
+        }
+        const coveredByParent = uniqueByHost.some((other) => !other.isDirectEmpty &&
+            !other.isIpLiteral &&
+            other.baseHost !== candidate.baseHost &&
+            (0, tags_1.doesRefererMatchTarget)(candidate.baseHost, other.baseHost).matched);
+        if (!coveredByParent) {
+            deduplicated.push(candidate);
+        }
+    }
+    return deduplicated;
+}
+/**
+ * Expands all items inside a `RefererTag` into clean canonical base-URL patterns
+ * for use in IIS URL Rewrite policies.
+ */
+function expandRefererTagToBasePatterns(tag) {
+    return expandRefererKeysToBasePatterns(tag.items.map((it) => it.key));
+}
+/**
+ * Combines multiple `ExpandedRefererBasePattern` items into a single compact IIS regex
+ * for `{HTTP_REFERER}` and `{HTTP_ORIGIN}`.
+ */
+function buildCombinedRefererAndOriginRegex(patterns, includeEmptyDirect = false) {
+    const domainPatterns = patterns.filter((p) => !p.isDirectEmpty);
+    const hasDirect = includeEmptyDirect || patterns.some((p) => p.isDirectEmpty);
+    const subCapableHosts = [];
+    const exactIpHosts = [];
+    const baseUrls = [];
+    for (const p of domainPatterns) {
+        baseUrls.push(p.baseUrl);
+        if (p.isIpLiteral) {
+            exactIpHosts.push(escapeRegexLiteral(p.baseHost));
+        }
+        else {
+            subCapableHosts.push(escapeRegexLiteral(p.baseHost));
+        }
+    }
+    const hostBranches = [];
+    if (subCapableHosts.length === 1) {
+        hostBranches.push(`([a-z0-9-]+\\.)*${subCapableHosts[0]}`);
+    }
+    else if (subCapableHosts.length > 1) {
+        hostBranches.push(`([a-z0-9-]+\\.)*(${subCapableHosts.join('|')})`);
+    }
+    if (exactIpHosts.length === 1) {
+        hostBranches.push(exactIpHosts[0]);
+    }
+    else if (exactIpHosts.length > 1) {
+        hostBranches.push(`(${exactIpHosts.join('|')})`);
+    }
+    if (hostBranches.length === 0) {
+        return {
+            refererPattern: '^(-|)$',
+            originPattern: '^(-|)$',
+            baseUrls: hasDirect ? ['(Direct / Empty Referer)'] : [],
+        };
+    }
+    const combinedHostGroup = hostBranches.length === 1 ? hostBranches[0] : `(${hostBranches.join('|')})`;
+    const refUrlPart = `https?://${combinedHostGroup}(:[0-9]+)?(/.*|$)`;
+    const origUrlPart = `https?://${combinedHostGroup}(:[0-9]+)?`;
+    const refererPattern = hasDirect ? `^(${refUrlPart}|-|)$` : `^${refUrlPart}`;
+    const originPattern = hasDirect ? `^(${origUrlPart}|-|)$` : `^${origUrlPart}$`;
+    if (hasDirect && !baseUrls.includes('(Direct / Empty Referer)')) {
+        baseUrls.push('(Direct / Empty Referer)');
+    }
+    return {
+        refererPattern,
+        originPattern,
+        baseUrls,
+    };
+}
+/**
+ * Builds an IIS URL Rewrite regex matching an ArcGIS Enterprise Service across both
+ * its REST/SOAP service endpoints (`/arcgis/rest/services/...`) and its dynamic output
+ * directory (`/arcgis/rest/directories/arcgisoutput/...`).
+ */
+function buildServiceUriRegex(service) {
+    if (service.serviceType === 'System') {
+        const cleanPath = service.serviceName.replace(/^\/+/, '');
+        if (!cleanPath || cleanPath === '/') {
+            return '^/?$';
+        }
+        return `^/?${escapeRegexLiteral(cleanPath)}(/.*|$)`;
+    }
+    const folderPrefix = service.folder ? `${escapeRegexLiteral(service.folder)}/` : '';
+    const escapedName = escapeRegexLiteral(service.serviceName);
+    const escapedType = escapeRegexLiteral(service.serviceType);
+    const restBranch = `(rest/)?services/${folderPrefix}${escapedName}/${escapedType}`;
+    const outputBranch = `rest/directories/arcgisoutput/${folderPrefix}${escapedName}_${escapedType}`;
+    return `^/?arcgis/(${restBranch}|${outputBranch})(/.*|$)`;
+}
+/**
+ * Builds an IIS URL Rewrite `<match url="...">` regex from a normalized URI stem
+ * (converting `*` wildcards such as `_ags_map*.png` or `/tile/{z}/{y}/{x}` to `[^/]*`).
+ */
+function buildUriStemRegex(stem) {
+    const trimmed = (stem || '').trim();
+    if (!trimmed || trimmed === '/') {
+        return '^/?$';
+    }
+    const withoutLeadingSlash = trimmed.replace(/^\/+/, '');
+    const segments = withoutLeadingSlash.split('*').map((part) => escapeRegexLiteral(part));
+    const wildcardConverted = segments.join('[^/]*');
+    // If the stem ends with a file extension (e.g. .png, .json, .pbf), match to end of path; otherwise allow subpaths
+    if (/\.[a-z0-9]{2,5}$/i.test(withoutLeadingSlash)) {
+        return `^/?${wildcardConverted}$`;
+    }
+    return `^/?${wildcardConverted}(/.*|$)`;
+}
+/**
+ * Builds a single combined IIS `<match url="...">` regex from a list of target
+ * ArcGIS Services and normalized URI stems. Returns `.*` if both lists are empty.
+ */
+function buildCombinedScopeUriRegex(services, uris) {
+    const branches = [];
+    for (const srv of services) {
+        branches.push(buildServiceUriRegex(srv));
+    }
+    for (const u of uris) {
+        branches.push(buildUriStemRegex(u.stem));
+    }
+    if (branches.length === 0) {
+        return '.*';
+    }
+    if (branches.length === 1) {
+        return branches[0];
+    }
+    // Strip outer ^/? from branches when possible to keep combined regex concise and readable
+    const stripped = branches.map((b) => b.replace(/^\^\/\?/, ''));
+    return `^/?(${stripped.join('|')})`;
+}
+/**
+ * Default IIS regex patterns for the four high-level User-Agent categories.
+ */
+exports.UA_CATEGORY_IIS_REGEX = {
+    bot_script: '(Trove|python-requests|python-urllib|DeedloreReports|curl|wget|aiohttp|httpx|axios|Go-http-client|Java/|Scrapy|bot|crawler|spider|headless|^-$|^$)',
+    gis: '(ArcGIS|ArcMap|ArcCatalog|QGIS|GDAL|OGR|FME|GeoServer|MapInfo)',
+    monitoring: '(ELB-HealthChecker|UptimeRobot|Pingdom|Datadog|NewRelic|Nagios|Zabbix|StatusCake|Site24x7)',
+    browser: 'Mozilla/5\\.0.*(Chrome|CriOS|Edg|Firefox|FxiOS|Safari)',
+};
+/**
+ * Converts a single `RuleTargetUserAgent` (category or raw UA string) into an IIS
+ * `{HTTP_USER_AGENT}` regex fragment.
+ */
+function buildUserAgentTargetRegex(target) {
+    if (target.kind === 'category' && target.category) {
+        return exports.UA_CATEGORY_IIS_REGEX[target.category] || escapeRegexLiteral(target.label);
+    }
+    const rawLabel = (target.label || '').trim();
+    if (!rawLabel || rawLabel === '-' || rawLabel.toLowerCase() === '(empty / none)') {
+        return '^(-|)$';
+    }
+    // Escape regex metacharacters and allow '+' or ' ' interchangeably for W3C vs HTTP header spaces
+    return escapeRegexLiteral(rawLabel).replace(/(\\\+|\s)+/g, '[ +]');
+}
+/**
+ * Combines multiple `RuleTargetUserAgent` items into a single IIS `{HTTP_USER_AGENT}` regex.
+ */
+function buildCombinedUserAgentRegex(targets) {
+    if (targets.length === 0)
+        return '';
+    const parts = targets.map((t) => buildUserAgentTargetRegex(t)).filter(Boolean);
+    if (parts.length === 0)
+        return '';
+    if (parts.length === 1)
+        return parts[0];
+    return `(${parts.join('|')})`;
+}
+/**
+ * Internal helper that resolves all Referer and RefererTag targets with a given `decision`
+ * (`'allow'` or `'block'`), grouped by effective `RefererHeaderMode` (`'both'`, `'referer'`, `'origin'`).
+ */
+function resolveGroupRefererPatternsByMode(group, decision, allTags) {
+    const byMode = {
+        both: [],
+        referer: [],
+        origin: [],
+    };
+    const rawKeysByMode = {
+        both: [],
+        referer: [],
+        origin: [],
+    };
+    const tagComments = [];
+    for (const ref of group.referers) {
+        if (ref.decision !== decision)
+            continue;
+        const mode = ref.headerMode || group.refererHeaderMode || 'both';
+        rawKeysByMode[mode].push(ref.key);
+    }
+    const tagMap = new Map();
+    for (const t of allTags) {
+        tagMap.set(t.id, t);
+    }
+    for (const tagRef of group.refererTags) {
+        if (tagRef.decision !== decision)
+            continue;
+        const mode = tagRef.headerMode || group.refererHeaderMode || 'both';
+        const tagObj = tagMap.get(tagRef.tagId) ||
+            allTags.find((t) => t.name.toLowerCase() === tagRef.tagName.toLowerCase());
+        if (tagObj && tagObj.items.length > 0) {
+            const expanded = expandRefererTagToBasePatterns(tagObj);
+            const baseUrls = expanded.map((e) => e.baseUrl).join(', ');
+            tagComments.push(`Tag "${tagObj.name}" (${decision.toUpperCase()}, mode=${mode}) expanded to base URLs: ${baseUrls}`);
+            for (const item of tagObj.items) {
+                rawKeysByMode[mode].push(item.key);
+            }
+        }
+        else {
+            tagComments.push(`Tag "${tagRef.tagName}" (${decision.toUpperCase()}, mode=${mode}) [no items found in tag]`);
+        }
+    }
+    for (const mode of ['both', 'referer', 'origin']) {
+        if (rawKeysByMode[mode].length > 0) {
+            byMode[mode] = expandRefererKeysToBasePatterns(rawKeysByMode[mode]);
+        }
+    }
+    return { byMode, tagComments };
+}
+/**
+ * Generates ready-to-use IIS URL Rewrite `<system.webServer><rewrite><rules>` XML
+ * from the provided `RewriteRuleGroup` list and `RefererTag` definitions.
+ *
+ * Key synthesis capabilities:
+ * - Translates *"Allow Service/URI X if Referer/Origin is Y, unless User-Agent is Z"* into
+ *   ordered IIS `<rule>` blocks with `<action type="CustomResponse" statusCode="403" ... />`.
+ * - Supports `RefererHeaderMode`:
+ *   - `'referer'`: matches `{HTTP_REFERER}`
+ *   - `'origin'`: matches `{HTTP_ORIGIN}`
+ *   - `'both'`: matches `{HTTP_REFERER}` OR `{HTTP_ORIGIN}` (using `MatchAny` when blocking,
+ *     and De Morgan's Law `MatchAll` + `negate="true"` on both headers when enforcing an allowlist
+ *     so requests matching *either* `Referer` or `Origin` are allowed through!).
+ * - Expands Referer Tags into canonical base-URL patterns (`https?://([a-z0-9-]+\.)*domain\.gov...`).
+ */
+function generateIisRewriteXml(groups, allTags = [], options = {}) {
+    const includeWrapper = options.includeWebConfigWrapper !== false;
+    const enabledGroups = groups.filter((g) => g.enabled);
+    const lines = [];
+    if (includeWrapper) {
+        lines.push('<?xml version="1.0" encoding="UTF-8"?>');
+        lines.push('<configuration>');
+        lines.push('  <system.webServer>');
+        lines.push('    <rewrite>');
+        lines.push('      <rules>');
+    }
+    else {
+        lines.push('<rules>');
+    }
+    const indent = includeWrapper ? '        ' : '  ';
+    let emittedRuleCount = 0;
+    for (const group of enabledGroups) {
+        const allowedServices = group.services.filter((s) => s.decision === 'allow');
+        const blockedServices = group.services.filter((s) => s.decision === 'block');
+        const allowedUris = group.uris.filter((u) => u.decision === 'allow');
+        const blockedUris = group.uris.filter((u) => u.decision === 'block');
+        const allowedUas = group.userAgents.filter((u) => u.decision === 'allow');
+        const blockedUas = group.userAgents.filter((u) => u.decision === 'block');
+        const allowRefResolved = resolveGroupRefererPatternsByMode(group, 'allow', allTags);
+        const blockRefResolved = resolveGroupRefererPatternsByMode(group, 'block', allTags);
+        const hasAllowedRefs = allowRefResolved.byMode.both.length > 0 ||
+            allowRefResolved.byMode.referer.length > 0 ||
+            allowRefResolved.byMode.origin.length > 0;
+        const hasBlockedRefs = blockRefResolved.byMode.both.length > 0 ||
+            blockRefResolved.byMode.referer.length > 0 ||
+            blockRefResolved.byMode.origin.length > 0;
+        const hasUaOrRefConditions = allowedUas.length > 0 ||
+            blockedUas.length > 0 ||
+            hasAllowedRefs ||
+            hasBlockedRefs;
+        const totalTargets = group.services.length +
+            group.uris.length +
+            group.userAgents.length +
+            group.referers.length +
+            group.refererTags.length;
+        if (totalTargets === 0) {
+            continue;
+        }
+        lines.push(`${indent}<!-- ===================================================================== -->`);
+        lines.push(`${indent}<!-- Rule Group: ${sanitizeXmlComment(group.name)} -->`);
+        if (group.description) {
+            lines.push(`${indent}<!-- Description: ${sanitizeXmlComment(group.description)} -->`);
+        }
+        for (const tc of [...allowRefResolved.tagComments, ...blockRefResolved.tagComments]) {
+            lines.push(`${indent}<!-- ${sanitizeXmlComment(tc)} -->`);
+        }
+        // Determine primary URI scope for UA/Referer rules:
+        // - If Allowed Services/URIs are present, they define the target URI scope.
+        // - Else if Blocked Services/URIs are present AND there are UA/Referer conditions, scope to those Blocked Services/URIs.
+        // - Otherwise scope is global (".*").
+        const hasAllowedScope = allowedServices.length > 0 || allowedUris.length > 0;
+        const hasBlockedScope = blockedServices.length > 0 || blockedUris.length > 0;
+        const primaryScopeRegex = hasAllowedScope
+            ? buildCombinedScopeUriRegex(allowedServices, allowedUris)
+            : hasBlockedScope && hasUaOrRefConditions
+                ? buildCombinedScopeUriRegex(blockedServices, blockedUris)
+                : '.*';
+        // 1. If the group has explicitly Blocked Services/URIs AND either:
+        //    (a) no UA/Referer conditions exist, OR
+        //    (b) Allowed Services/URIs are also present (so Blocked Services/URIs are unconditional blocks)
+        if (hasBlockedScope && (!hasUaOrRefConditions || hasAllowedScope)) {
+            const blockedUriRegex = buildCombinedScopeUriRegex(blockedServices, blockedUris);
+            const ruleName = `${group.name} - Block Restricted Endpoints`;
+            lines.push(`${indent}<rule name="${escapeXmlAttr(ruleName)}" stopProcessing="true">`);
+            lines.push(`${indent}  <match url="${escapeXmlAttr(blockedUriRegex)}" ignoreCase="true" />`);
+            const safeguardConds = buildSafeguardConditionsXml(group, allowedUas);
+            if (safeguardConds.length > 0) {
+                lines.push(`${indent}  <conditions logicalGrouping="MatchAll">`);
+                for (const c of safeguardConds) {
+                    lines.push(`${indent}    ${c}`);
+                }
+                lines.push(`${indent}  </conditions>`);
+            }
+            lines.push(`${indent}  <action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden: Endpoint blocked by policy" statusDescription="Access to this endpoint is blocked by IIS traffic policy." />`);
+            lines.push(`${indent}</rule>`);
+            emittedRuleCount++;
+        }
+        // 2. Step A — Explicit Block / "Unless" Rule (Blocked User-Agents and/or Blocked Referers/Origins)
+        if (blockedUas.length > 0 || hasBlockedRefs) {
+            const denyConditions = [];
+            if (blockedUas.length > 0) {
+                const uaRegex = buildCombinedUserAgentRegex(blockedUas);
+                if (uaRegex) {
+                    denyConditions.push(`<add input="{HTTP_USER_AGENT}" pattern="${escapeXmlAttr(uaRegex)}" ignoreCase="true" />`);
+                }
+            }
+            for (const mode of ['both', 'referer', 'origin']) {
+                const patterns = blockRefResolved.byMode[mode];
+                if (patterns.length === 0)
+                    continue;
+                const combined = buildCombinedRefererAndOriginRegex(patterns, false);
+                if (mode === 'referer' || mode === 'both') {
+                    denyConditions.push(`<add input="{HTTP_REFERER}" pattern="${escapeXmlAttr(combined.refererPattern)}" ignoreCase="true" />`);
+                }
+                if (mode === 'origin' || mode === 'both') {
+                    denyConditions.push(`<add input="{HTTP_ORIGIN}" pattern="${escapeXmlAttr(combined.originPattern)}" ignoreCase="true" />`);
+                }
+            }
+            if (denyConditions.length > 0) {
+                const ruleName = `${group.name} - Block Deny List`;
+                lines.push(`${indent}<rule name="${escapeXmlAttr(ruleName)}" stopProcessing="true">`);
+                lines.push(`${indent}  <match url="${escapeXmlAttr(primaryScopeRegex)}" ignoreCase="true" />`);
+                lines.push(`${indent}  <conditions logicalGrouping="MatchAny">`);
+                for (const cond of denyConditions) {
+                    lines.push(`${indent}    ${cond}`);
+                }
+                lines.push(`${indent}  </conditions>`);
+                lines.push(`${indent}  <action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden: Blocked by traffic policy" statusDescription="Request matched blocked User-Agent, Referer, or Origin policy." />`);
+                lines.push(`${indent}</rule>`);
+                emittedRuleCount++;
+            }
+        }
+        // 3. Step B — Referer / Origin Allowlist Enforcement Rule ("Allow X only if Referer/Origin is Y")
+        if (hasAllowedRefs) {
+            const ruleName = `${group.name} - Enforce Referer and Origin Allowlist`;
+            lines.push(`${indent}<rule name="${escapeXmlAttr(ruleName)}" stopProcessing="true">`);
+            lines.push(`${indent}  <match url="${escapeXmlAttr(primaryScopeRegex)}" ignoreCase="true" />`);
+            lines.push(`${indent}  <conditions logicalGrouping="MatchAll">`);
+            const safeguards = buildSafeguardConditionsXml(group, []);
+            for (const s of safeguards) {
+                lines.push(`${indent}    ${s}`);
+            }
+            // Emit negated conditions for each active RefererHeaderMode bucket.
+            // Note: For 'both', emitting negate="true" on {HTTP_REFERER} AND negate="true" on {HTTP_ORIGIN}
+            // inside logicalGrouping="MatchAll" implements De Morgan's Law:
+            // Block (403) ONLY when NEITHER HTTP_REFERER NOR HTTP_ORIGIN matches the allowed base URLs.
+            for (const mode of ['both', 'referer', 'origin']) {
+                const patterns = allowRefResolved.byMode[mode];
+                if (patterns.length === 0)
+                    continue;
+                const combined = buildCombinedRefererAndOriginRegex(patterns, Boolean(group.allowEmptyReferer));
+                if (mode === 'referer' || mode === 'both') {
+                    lines.push(`${indent}    <add input="{HTTP_REFERER}" pattern="${escapeXmlAttr(combined.refererPattern)}" negate="true" ignoreCase="true" />`);
+                }
+                if (mode === 'origin' || mode === 'both') {
+                    lines.push(`${indent}    <add input="{HTTP_ORIGIN}" pattern="${escapeXmlAttr(combined.originPattern)}" negate="true" ignoreCase="true" />`);
+                }
+            }
+            lines.push(`${indent}  </conditions>`);
+            lines.push(`${indent}  <action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden: Referer or Origin not in allowlist" statusDescription="Access requires an authorized Referer or Origin header." />`);
+            lines.push(`${indent}</rule>`);
+            emittedRuleCount++;
+        }
+        // 4. Step C — User-Agent Allowlist Enforcement Rule (when Allowed UAs are specified)
+        if (allowedUas.length > 0) {
+            const uaAllowRegex = buildCombinedUserAgentRegex(allowedUas);
+            if (uaAllowRegex) {
+                const ruleName = `${group.name} - Enforce User-Agent Allowlist`;
+                lines.push(`${indent}<rule name="${escapeXmlAttr(ruleName)}" stopProcessing="true">`);
+                lines.push(`${indent}  <match url="${escapeXmlAttr(primaryScopeRegex)}" ignoreCase="true" />`);
+                lines.push(`${indent}  <conditions logicalGrouping="MatchAll">`);
+                const safeguards = buildSafeguardConditionsXml(group, []);
+                for (const s of safeguards) {
+                    lines.push(`${indent}    ${s}`);
+                }
+                lines.push(`${indent}    <add input="{HTTP_USER_AGENT}" pattern="${escapeXmlAttr(uaAllowRegex)}" negate="true" ignoreCase="true" />`);
+                lines.push(`${indent}  </conditions>`);
+                lines.push(`${indent}  <action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden: User-Agent not in allowlist" statusDescription="Access requires an authorized User-Agent." />`);
+                lines.push(`${indent}</rule>`);
+                emittedRuleCount++;
+            }
+        }
+        // 5. Pure Endpoint Allow Rule (when a group ONLY marks Services/URIs as Allow so they bypass later rules)
+        if (hasAllowedScope && !hasUaOrRefConditions) {
+            const ruleName = `${group.name} - Allow Endpoints`;
+            lines.push(`${indent}<rule name="${escapeXmlAttr(ruleName)}" stopProcessing="true">`);
+            lines.push(`${indent}  <match url="${escapeXmlAttr(primaryScopeRegex)}" ignoreCase="true" />`);
+            lines.push(`${indent}  <action type="None" />`);
+            lines.push(`${indent}</rule>`);
+            emittedRuleCount++;
+        }
+    }
+    if (emittedRuleCount === 0) {
+        lines.push(`${indent}<!-- No active allow/block targets selected yet. Toggle Rule Builder Mode and click [Allow] or [Block] on any URI, User-Agent, or Referer row. -->`);
+    }
+    if (includeWrapper) {
+        lines.push('      </rules>');
+        lines.push('    </rewrite>');
+        lines.push('  </system.webServer>');
+        lines.push('</configuration>');
+    }
+    else {
+        lines.push('</rules>');
+    }
+    return lines.join('\n');
+}
+/**
+ * Builds common safeguard `<add ... />` condition lines (`OPTIONS` preflight exemption,
+ * health-check probe exemption, and explicit User-Agent allow exemptions) for `MatchAll` rules.
+ */
+function buildSafeguardConditionsXml(group, explicitAllowedUas) {
+    const conds = [];
+    if (group.exemptOptionsRequests) {
+        conds.push('<add input="{REQUEST_METHOD}" pattern="^OPTIONS$" negate="true" ignoreCase="true" />');
+    }
+    if (group.exemptHealthChecks) {
+        conds.push('<add input="{HTTP_USER_AGENT}" pattern="(ELB-HealthChecker|UptimeRobot)" negate="true" ignoreCase="true" />');
+        conds.push('<add input="{URL}" pattern="^/?arcgis/rest/info/healthCheck" negate="true" ignoreCase="true" />');
+    }
+    if (explicitAllowedUas.length > 0) {
+        const allowUaRegex = buildCombinedUserAgentRegex(explicitAllowedUas);
+        if (allowUaRegex) {
+            conds.push(`<add input="{HTTP_USER_AGENT}" pattern="${escapeXmlAttr(allowUaRegex)}" negate="true" ignoreCase="true" />`);
+        }
+    }
+    return conds;
+}
+/**
+ * Formats a human-readable label for a `RefererHeaderMode`.
+ */
+function formatRefererHeaderModeLabel(mode) {
+    switch (mode) {
+        case 'referer':
+            return 'Referer Only ({HTTP_REFERER})';
+        case 'origin':
+            return 'Origin Only ({HTTP_ORIGIN})';
+        case 'both':
+        default:
+            return 'Referer or Origin (Both)';
+    }
+}
+/**
+ * Generates a comprehensive Markdown policy summary document describing all Rule Groups,
+ * expanded Referer Tag base URLs, simulated traffic impact, and the generated IIS `web.config` XML.
+ */
+function generatePolicySummaryMarkdown(groups, allTags = [], impact) {
+    const lines = [
+        '# IIS URL Rewrite Traffic Policy Summary',
+        '',
+        `Generated: ${new Date().toISOString()}`,
+        '',
+    ];
+    if (impact && impact.totalEvaluatedRequests > 0) {
+        const blockedMb = (impact.blockedBytes / (1024 * 1024)).toFixed(2);
+        const allowedMb = (impact.allowedBytes / (1024 * 1024)).toFixed(2);
+        lines.push('## Simulated Traffic Impact (Active Time Window)');
+        lines.push('');
+        lines.push(`- **Total Evaluated Requests**: ${impact.totalEvaluatedRequests.toLocaleString()}`);
+        lines.push(`- **Would Block (HTTP 403)**: ${impact.blockedRequests.toLocaleString()} requests (${impact.blockedPercent.toFixed(2)}%, ${blockedMb} MB)`);
+        lines.push(`- **Would Allow**: ${impact.allowedRequests.toLocaleString()} requests (${allowedMb} MB)`);
+        lines.push('');
+    }
+    lines.push('## Rule Groups');
+    lines.push('');
+    for (const group of groups) {
+        lines.push(`### ${group.name} (${group.enabled ? 'Enabled' : 'Disabled'})`);
+        if (group.description) {
+            lines.push(`> ${group.description}`);
+        }
+        lines.push(`- **Default Referer/Origin Header Match**: ${formatRefererHeaderModeLabel(group.refererHeaderMode)}`);
+        lines.push(`- **Safeguards**: Exempt CORS OPTIONS=${group.exemptOptionsRequests ? 'Yes' : 'No'}, Exempt Health Checks=${group.exemptHealthChecks ? 'Yes' : 'No'}, Allow Empty Referer=${group.allowEmptyReferer ? 'Yes' : 'No'}`);
+        if (group.services.length > 0 || group.uris.length > 0) {
+            lines.push('- **Target Services & URIs**:');
+            for (const s of group.services) {
+                lines.push(`  - \`[${s.decision.toUpperCase()}]\` Service: \`${s.label}\``);
+            }
+            for (const u of group.uris) {
+                lines.push(`  - \`[${u.decision.toUpperCase()}]\` URI Stem: \`${u.stem}\``);
+            }
+        }
+        else {
+            lines.push('- **Target Services & URIs**: All Endpoints (`.*`)');
+        }
+        if (group.referers.length > 0 || group.refererTags.length > 0) {
+            lines.push('- **Referer & Origin Rules**:');
+            for (const r of group.referers) {
+                const expanded = expandRefererKeyToBasePattern(r.key);
+                const mode = r.headerMode || group.refererHeaderMode;
+                lines.push(`  - \`[${r.decision.toUpperCase()}]\` Referer \`${r.key}\` (Base URL: \`${expanded.baseUrl}\`, Match: \`${mode}\`)`);
+            }
+            for (const rt of group.refererTags) {
+                const tagObj = allTags.find((t) => t.id === rt.tagId || t.name === rt.tagName);
+                const expandedList = tagObj ? expandRefererTagToBasePatterns(tagObj) : [];
+                const baseUrls = expandedList.map((e) => `\`${e.baseUrl}\``).join(', ') || '*(empty tag)*';
+                const mode = rt.headerMode || group.refererHeaderMode;
+                lines.push(`  - \`[${rt.decision.toUpperCase()}]\` Referer Tag **${rt.tagName}** (Match: \`${mode}\`) -> Base URLs: ${baseUrls}`);
+            }
+        }
+        if (group.userAgents.length > 0) {
+            lines.push('- **User-Agent Rules**:');
+            for (const ua of group.userAgents) {
+                const kindLabel = ua.kind === 'category' && ua.category
+                    ? `Category: ${UA_CATEGORY_LABELS[ua.category]}`
+                    : `User-Agent: ${ua.label}`;
+                lines.push(`  - \`[${ua.decision.toUpperCase()}]\` \`${kindLabel}\``);
+            }
+        }
+        lines.push('');
+    }
+    lines.push('## Generated IIS `web.config` XML');
+    lines.push('');
+    lines.push('```xml');
+    lines.push(generateIisRewriteXml(groups, allTags, { includeWebConfigWrapper: true }));
+    lines.push('```');
+    lines.push('');
+    return lines.join('\n');
+}
+/**
+ * Manages named IIS URL Rewrite Rule Groups (`RewriteRuleGroup[]`) with browser
+ * `localStorage` persistence and one-click `Allow` / `Block` item toggling.
+ */
+class RewriteRuleStore {
+    constructor(customStorage) {
+        this.groups = [];
+        this.activeGroupId = '';
+        this.changeListeners = [];
+        this.storage = customStorage || RewriteRuleStore.createDefaultStorage();
+        this.loadFromStorage();
+    }
+    static createDefaultStorage() {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            return {
+                getItem: (k) => {
+                    try {
+                        return window.localStorage.getItem(k);
+                    }
+                    catch {
+                        return null;
+                    }
+                },
+                setItem: (k, v) => {
+                    try {
+                        window.localStorage.setItem(k, v);
+                    }
+                    catch {
+                        // Ignore storage quota errors
+                    }
+                },
+            };
+        }
+        const memoryMap = new Map();
+        return {
+            getItem: (k) => memoryMap.get(k) ?? null,
+            setItem: (k, v) => {
+                memoryMap.set(k, v);
+            },
+        };
+    }
+    static createBlankGroup(indexNumber, name) {
+        const now = new Date().toISOString();
+        return {
+            id: `rule_grp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${indexNumber}`,
+            name: (name || '').trim() || `Rule ${indexNumber}: Traffic Policy`,
+            enabled: true,
+            description: '',
+            refererHeaderMode: 'both',
+            allowEmptyReferer: false,
+            exemptOptionsRequests: true,
+            exemptHealthChecks: true,
+            services: [],
+            uris: [],
+            userAgents: [],
+            referers: [],
+            refererTags: [],
+            createdAt: now,
+            updatedAt: now,
+        };
+    }
+    onChange(listener) {
+        this.changeListeners.push(listener);
+    }
+    notifyChange() {
+        this.saveToStorage();
+        for (const listener of this.changeListeners) {
+            listener();
+        }
+    }
+    loadFromStorage() {
+        const raw = this.storage.getItem(exports.RULE_STORAGE_KEY);
+        if (!raw) {
+            const initial = RewriteRuleStore.createBlankGroup(1);
+            this.groups = [initial];
+            this.activeGroupId = initial.id;
+            return;
+        }
+        try {
+            const parsed = JSON.parse(raw);
+            const rawGroups = Array.isArray(parsed)
+                ? parsed
+                : Array.isArray(parsed?.groups)
+                    ? parsed.groups
+                    : [];
+            const sanitized = rawGroups
+                .filter((g) => g && typeof g.id === 'string' && typeof g.name === 'string')
+                .map((g, idx) => RewriteRuleStore.sanitizeGroup(g, idx + 1));
+            if (sanitized.length === 0) {
+                const initial = RewriteRuleStore.createBlankGroup(1);
+                this.groups = [initial];
+                this.activeGroupId = initial.id;
+                return;
+            }
+            this.groups = sanitized;
+            const requestedActive = typeof parsed?.activeGroupId === 'string' ? parsed.activeGroupId : '';
+            this.activeGroupId = this.groups.some((g) => g.id === requestedActive)
+                ? requestedActive
+                : this.groups[0].id;
+        }
+        catch {
+            const initial = RewriteRuleStore.createBlankGroup(1);
+            this.groups = [initial];
+            this.activeGroupId = initial.id;
+        }
+    }
+    static sanitizeGroup(raw, fallbackNumber) {
+        const now = new Date().toISOString();
+        const validMode = (m) => m === 'referer' || m === 'origin' || m === 'both' ? m : 'both';
+        const validDecision = (d) => (d === 'allow' ? 'allow' : 'block');
+        return {
+            id: String(raw.id || `rule_grp_${Date.now()}_${fallbackNumber}`),
+            name: String(raw.name || '').trim() || `Rule ${fallbackNumber}: Traffic Policy`,
+            enabled: raw.enabled !== false,
+            description: typeof raw.description === 'string' ? raw.description : '',
+            refererHeaderMode: validMode(raw.refererHeaderMode),
+            allowEmptyReferer: Boolean(raw.allowEmptyReferer),
+            exemptOptionsRequests: raw.exemptOptionsRequests !== false,
+            exemptHealthChecks: raw.exemptHealthChecks !== false,
+            services: Array.isArray(raw.services)
+                ? raw.services
+                    .filter((s) => s && typeof s.serviceId === 'number')
+                    .map((s) => ({
+                    serviceId: Number(s.serviceId),
+                    label: String(s.label || ''),
+                    folder: s.folder ? String(s.folder) : null,
+                    serviceName: String(s.serviceName || ''),
+                    serviceType: String(s.serviceType || 'MapServer'),
+                    decision: validDecision(s.decision),
+                }))
+                : [],
+            uris: Array.isArray(raw.uris)
+                ? raw.uris
+                    .filter((u) => u && typeof u.uriId === 'number' && typeof u.stem === 'string')
+                    .map((u) => ({
+                    uriId: Number(u.uriId),
+                    stem: String(u.stem),
+                    decision: validDecision(u.decision),
+                }))
+                : [],
+            userAgents: Array.isArray(raw.userAgents)
+                ? raw.userAgents
+                    .filter((ua) => ua && typeof ua.key === 'string')
+                    .map((ua) => ({
+                    key: String(ua.key),
+                    kind: ua.kind === 'category' ? 'category' : 'raw',
+                    category: ua.category,
+                    uaId: typeof ua.uaId === 'number' ? ua.uaId : undefined,
+                    label: String(ua.label || ua.key),
+                    family: typeof ua.family === 'string' ? ua.family : undefined,
+                    decision: validDecision(ua.decision),
+                }))
+                : [],
+            referers: Array.isArray(raw.referers)
+                ? raw.referers
+                    .filter((r) => r && typeof r.key === 'string' && r.key.trim().length > 0)
+                    .map((r) => ({
+                    key: String(r.key).trim(),
+                    decision: validDecision(r.decision),
+                    headerMode: r.headerMode ? validMode(r.headerMode) : undefined,
+                }))
+                : [],
+            refererTags: Array.isArray(raw.refererTags)
+                ? raw.refererTags
+                    .filter((rt) => rt && typeof rt.tagId === 'string')
+                    .map((rt) => ({
+                    tagId: String(rt.tagId),
+                    tagName: String(rt.tagName || rt.tagId),
+                    decision: validDecision(rt.decision),
+                    headerMode: rt.headerMode ? validMode(rt.headerMode) : undefined,
+                }))
+                : [],
+            createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+            updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now,
+        };
+    }
+    saveToStorage() {
+        const payload = {
+            activeGroupId: this.activeGroupId,
+            groups: this.groups,
+        };
+        this.storage.setItem(exports.RULE_STORAGE_KEY, JSON.stringify(payload));
+    }
+    cloneGroup(g) {
+        return {
+            ...g,
+            services: g.services.map((s) => ({ ...s })),
+            uris: g.uris.map((u) => ({ ...u })),
+            userAgents: g.userAgents.map((ua) => ({ ...ua })),
+            referers: g.referers.map((r) => ({ ...r })),
+            refererTags: g.refererTags.map((rt) => ({ ...rt })),
+        };
+    }
+    getGroups() {
+        return this.groups.map((g) => this.cloneGroup(g));
+    }
+    getActiveGroupId() {
+        return this.activeGroupId;
+    }
+    getActiveGroup() {
+        const found = this.groups.find((g) => g.id === this.activeGroupId) || this.groups[0];
+        return this.cloneGroup(found);
+    }
+    setActiveGroupId(groupId) {
+        if (this.groups.some((g) => g.id === groupId)) {
+            this.activeGroupId = groupId;
+            this.notifyChange();
+            return true;
+        }
+        return false;
+    }
+    resolveTargetGroup(groupId) {
+        const id = groupId || this.activeGroupId;
+        return this.groups.find((g) => g.id === id) || this.groups[0];
+    }
+    createGroup(name) {
+        const nextNum = this.groups.length + 1;
+        const grp = RewriteRuleStore.createBlankGroup(nextNum, name);
+        this.groups.push(grp);
+        this.activeGroupId = grp.id;
+        this.notifyChange();
+        return this.cloneGroup(grp);
+    }
+    updateGroup(groupId, updates) {
+        const grp = this.groups.find((g) => g.id === groupId);
+        if (!grp)
+            return null;
+        if (updates.name !== undefined && updates.name.trim()) {
+            grp.name = updates.name.trim();
+        }
+        if (updates.enabled !== undefined) {
+            grp.enabled = Boolean(updates.enabled);
+        }
+        if (updates.description !== undefined) {
+            grp.description = updates.description;
+        }
+        if (updates.refererHeaderMode !== undefined) {
+            grp.refererHeaderMode = updates.refererHeaderMode;
+        }
+        if (updates.allowEmptyReferer !== undefined) {
+            grp.allowEmptyReferer = Boolean(updates.allowEmptyReferer);
+        }
+        if (updates.exemptOptionsRequests !== undefined) {
+            grp.exemptOptionsRequests = Boolean(updates.exemptOptionsRequests);
+        }
+        if (updates.exemptHealthChecks !== undefined) {
+            grp.exemptHealthChecks = Boolean(updates.exemptHealthChecks);
+        }
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+        return this.cloneGroup(grp);
+    }
+    deleteGroup(groupId) {
+        const idx = this.groups.findIndex((g) => g.id === groupId);
+        if (idx === -1)
+            return false;
+        this.groups.splice(idx, 1);
+        if (this.groups.length === 0) {
+            const fresh = RewriteRuleStore.createBlankGroup(1);
+            this.groups.push(fresh);
+        }
+        if (!this.groups.some((g) => g.id === this.activeGroupId)) {
+            this.activeGroupId = this.groups[0].id;
+        }
+        this.notifyChange();
+        return true;
+    }
+    clearGroupItems(groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        grp.services = [];
+        grp.uris = [];
+        grp.userAgents = [];
+        grp.referers = [];
+        grp.refererTags = [];
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+    }
+    // --- Service Targets ---
+    getServiceDecision(serviceId, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const found = grp.services.find((s) => s.serviceId === serviceId);
+        return found ? found.decision : null;
+    }
+    toggleServiceDecision(target, decision, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const idx = grp.services.findIndex((s) => s.serviceId === target.serviceId);
+        let result = decision;
+        if (idx >= 0) {
+            if (grp.services[idx].decision === decision) {
+                grp.services.splice(idx, 1);
+                result = null;
+            }
+            else {
+                grp.services[idx].decision = decision;
+            }
+        }
+        else {
+            grp.services.push({ ...target, decision });
+        }
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+        return result;
+    }
+    removeServiceTarget(serviceId, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const before = grp.services.length;
+        grp.services = grp.services.filter((s) => s.serviceId !== serviceId);
+        if (grp.services.length !== before) {
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+            return true;
+        }
+        return false;
+    }
+    // --- URI Targets ---
+    getUriDecision(uriId, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const found = grp.uris.find((u) => u.uriId === uriId);
+        return found ? found.decision : null;
+    }
+    toggleUriDecision(target, decision, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const idx = grp.uris.findIndex((u) => u.uriId === target.uriId);
+        let result = decision;
+        if (idx >= 0) {
+            if (grp.uris[idx].decision === decision) {
+                grp.uris.splice(idx, 1);
+                result = null;
+            }
+            else {
+                grp.uris[idx].decision = decision;
+            }
+        }
+        else {
+            grp.uris.push({ ...target, decision });
+        }
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+        return result;
+    }
+    removeUriTarget(uriId, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const before = grp.uris.length;
+        grp.uris = grp.uris.filter((u) => u.uriId !== uriId);
+        if (grp.uris.length !== before) {
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+            return true;
+        }
+        return false;
+    }
+    // --- User-Agent Targets ---
+    getUserAgentDecision(key, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const found = grp.userAgents.find((ua) => ua.key === key);
+        return found ? found.decision : null;
+    }
+    toggleUserAgentDecision(target, decision, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const idx = grp.userAgents.findIndex((ua) => ua.key === target.key);
+        let result = decision;
+        if (idx >= 0) {
+            if (grp.userAgents[idx].decision === decision) {
+                grp.userAgents.splice(idx, 1);
+                result = null;
+            }
+            else {
+                grp.userAgents[idx].decision = decision;
+            }
+        }
+        else {
+            grp.userAgents.push({ ...target, decision });
+        }
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+        return result;
+    }
+    removeUserAgentTarget(key, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const before = grp.userAgents.length;
+        grp.userAgents = grp.userAgents.filter((ua) => ua.key !== key);
+        if (grp.userAgents.length !== before) {
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+            return true;
+        }
+        return false;
+    }
+    // --- Referer Targets ---
+    getRefererDecision(refererKey, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const norm = (0, tags_1.normalizeRefererKey)(refererKey);
+        const found = grp.referers.find((r) => (0, tags_1.normalizeRefererKey)(r.key) === norm);
+        return found ? found.decision : null;
+    }
+    toggleRefererDecision(refererKey, decision, headerMode, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const norm = (0, tags_1.normalizeRefererKey)(refererKey);
+        const idx = grp.referers.findIndex((r) => (0, tags_1.normalizeRefererKey)(r.key) === norm);
+        let result = decision;
+        if (idx >= 0) {
+            if (grp.referers[idx].decision === decision) {
+                grp.referers.splice(idx, 1);
+                result = null;
+            }
+            else {
+                grp.referers[idx].decision = decision;
+                if (headerMode)
+                    grp.referers[idx].headerMode = headerMode;
+            }
+        }
+        else {
+            grp.referers.push({
+                key: refererKey.trim(),
+                decision,
+                headerMode,
+            });
+        }
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+        return result;
+    }
+    setRefererHeaderModeForItem(refererKey, headerMode, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const norm = (0, tags_1.normalizeRefererKey)(refererKey);
+        const found = grp.referers.find((r) => (0, tags_1.normalizeRefererKey)(r.key) === norm);
+        if (found) {
+            found.headerMode = headerMode;
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+        }
+    }
+    removeRefererTarget(refererKey, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const norm = (0, tags_1.normalizeRefererKey)(refererKey);
+        const before = grp.referers.length;
+        grp.referers = grp.referers.filter((r) => (0, tags_1.normalizeRefererKey)(r.key) !== norm);
+        if (grp.referers.length !== before) {
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+            return true;
+        }
+        return false;
+    }
+    // --- Referer Tag Targets ---
+    getRefererTagDecision(tagId, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const found = grp.refererTags.find((rt) => rt.tagId === tagId);
+        return found ? found.decision : null;
+    }
+    toggleRefererTagDecision(tag, decision, headerMode, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const idx = grp.refererTags.findIndex((rt) => rt.tagId === tag.id);
+        let result = decision;
+        if (idx >= 0) {
+            if (grp.refererTags[idx].decision === decision) {
+                grp.refererTags.splice(idx, 1);
+                result = null;
+            }
+            else {
+                grp.refererTags[idx].decision = decision;
+                grp.refererTags[idx].tagName = tag.name;
+                if (headerMode)
+                    grp.refererTags[idx].headerMode = headerMode;
+            }
+        }
+        else {
+            grp.refererTags.push({
+                tagId: tag.id,
+                tagName: tag.name,
+                decision,
+                headerMode,
+            });
+        }
+        grp.updatedAt = new Date().toISOString();
+        this.notifyChange();
+        return result;
+    }
+    setRefererTagHeaderModeForItem(tagId, headerMode, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const found = grp.refererTags.find((rt) => rt.tagId === tagId);
+        if (found) {
+            found.headerMode = headerMode;
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+        }
+    }
+    removeRefererTagTarget(tagId, groupId) {
+        const grp = this.resolveTargetGroup(groupId);
+        const before = grp.refererTags.length;
+        grp.refererTags = grp.refererTags.filter((rt) => rt.tagId !== tagId);
+        if (grp.refererTags.length !== before) {
+            grp.updatedAt = new Date().toISOString();
+            this.notifyChange();
+            return true;
+        }
+        return false;
+    }
+    exportJson() {
+        return JSON.stringify({
+            activeGroupId: this.activeGroupId,
+            groups: this.groups,
+        }, null, 2);
+    }
+    importJson(jsonString) {
+        const parsed = JSON.parse(jsonString);
+        const rawGroups = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed?.groups)
+                ? parsed.groups
+                : [];
+        if (rawGroups.length === 0) {
+            throw new Error('No valid rule groups found in JSON.');
+        }
+        const sanitized = rawGroups.map((g, i) => RewriteRuleStore.sanitizeGroup(g, i + 1));
+        this.groups = sanitized;
+        this.activeGroupId = sanitized[0].id;
+        this.notifyChange();
+        return sanitized.length;
+    }
+}
+exports.RewriteRuleStore = RewriteRuleStore;
+
+  };
   __modules["charts"] = function(exports, require, module) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -1429,15 +2634,45 @@ const tags_1 = require("./tags");
 class FacetTablesRenderer {
     constructor(options) {
         this.expandedUaCategories = new Set(['bot_script', 'gis']);
+        this.ruleBuilderMode = false;
+        this.activeRuleGroup = null;
         this.uriTableBody = options.uriTableBody;
         this.uaTableBody = options.uaTableBody;
         this.refererTableBody = options.refererTableBody;
         this.callbacks = options.callbacks;
     }
-    renderUriTable(rows, mode) {
+    setRuleBuilderState(ruleBuilderMode, activeRuleGroup) {
+        this.ruleBuilderMode = ruleBuilderMode;
+        this.activeRuleGroup = activeRuleGroup;
+    }
+    renderRuleActionButtonsHtml(decision, dataAttrs, targetTitle) {
+        const allowActive = decision === 'allow' ? 'active' : '';
+        const blockActive = decision === 'block' ? 'active' : '';
+        return `<span class="rule-row-actions">
+      <button type="button" class="rule-action-btn allow-btn ${allowActive}" data-rule-decision="allow" ${dataAttrs} title="Allow ${escapeHtml(targetTitle)} in active IIS Rewrite Rule Group">✓ Allow</button>
+      <button type="button" class="rule-action-btn block-btn ${blockActive}" data-rule-decision="block" ${dataAttrs} title="Block (403) ${escapeHtml(targetTitle)} in active IIS Rewrite Rule Group">✕ Block</button>
+    </span>`;
+    }
+    renderUriTable(rows, mode, ruleOptions) {
         if (!rows || rows.length === 0) {
             this.uriTableBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching ${mode === 'service' ? 'services' : 'URIs'}</td></tr>`;
             return;
+        }
+        const isRuleMode = ruleOptions?.ruleBuilderMode !== undefined
+            ? ruleOptions.ruleBuilderMode
+            : this.ruleBuilderMode;
+        const activeGroup = ruleOptions?.activeRuleGroup !== undefined
+            ? ruleOptions.activeRuleGroup
+            : this.activeRuleGroup;
+        const serviceDecisionMap = new Map();
+        const uriDecisionMap = new Map();
+        if (isRuleMode && activeGroup) {
+            for (const s of activeGroup.services) {
+                serviceDecisionMap.set(s.serviceId, s.decision);
+            }
+            for (const u of activeGroup.uris) {
+                uriDecisionMap.set(u.uriId, u.decision);
+            }
         }
         let maxCount = 1;
         for (const r of rows) {
@@ -1447,15 +2682,30 @@ class FacetTablesRenderer {
         this.uriTableBody.innerHTML = rows
             .map((row) => {
             const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
+            const numKey = Number(row.key);
+            const decision = isRuleMode
+                ? mode === 'service'
+                    ? serviceDecisionMap.get(numKey) ?? null
+                    : uriDecisionMap.get(numKey) ?? null
+                : null;
+            const ruleRowClass = decision === 'allow'
+                ? 'rule-row-allowed'
+                : decision === 'block'
+                    ? 'rule-row-blocked'
+                    : '';
             const badgeHtml = row.sublabel
                 ? `<span class="row-subbadge">${escapeHtml(row.sublabel)}</span>`
                 : '';
+            const ruleBtnsHtml = isRuleMode
+                ? this.renderRuleActionButtonsHtml(decision, `data-uri-key="${numKey}" data-uri-label="${escapeHtml(row.label)}"`, row.label)
+                : '';
             return `
-          <tr class="facet-row ${row.isSelected ? 'selected' : ''}" data-key="${row.key}">
+          <tr class="facet-row ${row.isSelected ? 'selected' : ''} ${ruleRowClass}" data-key="${row.key}">
             <td class="col-label" title="${escapeHtml(row.label)}">
               <div class="label-with-bar">
                 <div class="pct-bar" style="width:${barW}%"></div>
                 <div class="label-content">
+                  ${ruleBtnsHtml}
                   <span class="primary-label">${escapeHtml(row.label)}</span>
                   ${badgeHtml}
                 </div>
@@ -1468,6 +2718,23 @@ class FacetTablesRenderer {
         `;
         })
             .join('');
+        this.uriTableBody.querySelectorAll('.rule-action-btn').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const el = btn;
+                const decision = el.dataset.ruleDecision;
+                const id = Number(el.dataset.uriKey);
+                const label = el.dataset.uriLabel || '';
+                if (!decision || isNaN(id))
+                    return;
+                if (mode === 'service') {
+                    this.callbacks.onRuleToggleService?.(id, label, decision);
+                }
+                else {
+                    this.callbacks.onRuleToggleUri?.(id, label, decision);
+                }
+            });
+        });
         this.uriTableBody.querySelectorAll('.facet-row').forEach((tr) => {
             tr.addEventListener('click', () => {
                 const id = Number(tr.dataset.key);
@@ -1482,10 +2749,22 @@ class FacetTablesRenderer {
             });
         });
     }
-    renderUaTable(rows, mode) {
+    renderUaTable(rows, mode, ruleOptions) {
         if (!rows || rows.length === 0) {
             this.uaTableBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching User-Agents</td></tr>`;
             return;
+        }
+        const isRuleMode = ruleOptions?.ruleBuilderMode !== undefined
+            ? ruleOptions.ruleBuilderMode
+            : this.ruleBuilderMode;
+        const activeGroup = ruleOptions?.activeRuleGroup !== undefined
+            ? ruleOptions.activeRuleGroup
+            : this.activeRuleGroup;
+        const uaDecisionByKey = new Map();
+        if (isRuleMode && activeGroup) {
+            for (const ua of activeGroup.userAgents) {
+                uaDecisionByKey.set(ua.key, ua.decision);
+            }
         }
         let maxCount = 1;
         for (const r of rows) {
@@ -1499,8 +2778,17 @@ class FacetTablesRenderer {
                 const isExpanded = this.expandedUaCategories.has(catKey);
                 const barW = Math.max(1, Math.round((catRow.count / maxCount) * 100));
                 const catBadgeClass = `ua-cat-${catKey}`;
+                const catDecision = isRuleMode ? uaDecisionByKey.get(`cat:${catKey}`) ?? null : null;
+                const catRuleRowClass = catDecision === 'allow'
+                    ? 'rule-row-allowed'
+                    : catDecision === 'block'
+                        ? 'rule-row-blocked'
+                        : '';
+                const catRuleBtns = isRuleMode
+                    ? this.renderRuleActionButtonsHtml(catDecision, `data-rule-ua-kind="category" data-rule-ua-cat="${escapeHtml(catKey)}" data-rule-ua-label="${escapeHtml(catRow.label)}"`, catRow.label)
+                    : '';
                 htmlParts.push(`
-          <tr class="facet-row ua-category-row ${catRow.isSelected ? 'selected' : ''}" data-cat="${escapeHtml(catKey)}">
+          <tr class="facet-row ua-category-row ${catRow.isSelected ? 'selected' : ''} ${catRuleRowClass}" data-cat="${escapeHtml(catKey)}">
             <td class="col-label">
               <div class="label-with-bar">
                 <div class="pct-bar ${catBadgeClass}-bar" style="width:${barW}%"></div>
@@ -1508,6 +2796,7 @@ class FacetTablesRenderer {
                   <button type="button" class="expand-btn" data-expand-cat="${escapeHtml(catKey)}" title="Expand / collapse individual User-Agent strings">
                     ${isExpanded ? '▼' : '▶'}
                   </button>
+                  ${catRuleBtns}
                   <span class="ua-cat-pill ${catBadgeClass}">${escapeHtml(catRow.label)}</span>
                   <span class="row-subbadge">${escapeHtml(catRow.sublabel || '')}</span>
                 </div>
@@ -1526,12 +2815,24 @@ class FacetTablesRenderer {
                     }
                     for (const child of catRow.children) {
                         const chBarW = Math.max(1, Math.round((child.count / maxChild) * 100));
+                        const childDecision = isRuleMode
+                            ? uaDecisionByKey.get(`ua:${child.key}`) ?? null
+                            : null;
+                        const childRuleRowClass = childDecision === 'allow'
+                            ? 'rule-row-allowed'
+                            : childDecision === 'block'
+                                ? 'rule-row-blocked'
+                                : '';
+                        const childRuleBtns = isRuleMode
+                            ? this.renderRuleActionButtonsHtml(childDecision, `data-rule-ua-kind="raw" data-rule-ua-id="${child.key}" data-rule-ua-label="${escapeHtml(child.label)}" data-rule-ua-sublabel="${escapeHtml(child.sublabel || '')}"`, child.label)
+                            : '';
                         htmlParts.push(`
-              <tr class="facet-row ua-child-row ${child.isSelected ? 'selected' : ''}" data-ua-id="${child.key}">
+              <tr class="facet-row ua-child-row ${child.isSelected ? 'selected' : ''} ${childRuleRowClass}" data-ua-id="${child.key}">
                 <td class="col-label child-indent" title="${escapeHtml(child.label)}">
                   <div class="label-with-bar">
                     <div class="pct-bar child-pct-bar" style="width:${chBarW}%"></div>
                     <div class="label-content">
+                      ${childRuleBtns}
                       <span class="family-tag">${escapeHtml(child.sublabel || '')}</span>
                       <span class="primary-label mono-sm">${escapeHtml(child.label)}</span>
                     </div>
@@ -1559,9 +2860,10 @@ class FacetTablesRenderer {
                     else {
                         this.expandedUaCategories.add(catKey);
                     }
-                    this.renderUaTable(rows, mode);
+                    this.renderUaTable(rows, mode, ruleOptions);
                 });
             });
+            this.attachUaRuleActionListeners();
             // Attach category filter click listeners
             this.uaTableBody.querySelectorAll('.ua-category-row').forEach((tr) => {
                 tr.addEventListener('click', () => {
@@ -1586,12 +2888,24 @@ class FacetTablesRenderer {
                 .map((row) => {
                 const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
                 const catClass = `ua-cat-${row.category || 'bot_script'}`;
+                const rawDecision = isRuleMode
+                    ? uaDecisionByKey.get(`ua:${row.key}`) ?? null
+                    : null;
+                const rawRuleRowClass = rawDecision === 'allow'
+                    ? 'rule-row-allowed'
+                    : rawDecision === 'block'
+                        ? 'rule-row-blocked'
+                        : '';
+                const rawRuleBtns = isRuleMode
+                    ? this.renderRuleActionButtonsHtml(rawDecision, `data-rule-ua-kind="raw" data-rule-ua-id="${row.key}" data-rule-ua-label="${escapeHtml(row.label)}" data-rule-ua-sublabel="${escapeHtml(row.sublabel || '')}"`, row.label)
+                    : '';
                 return `
-            <tr class="facet-row ${row.isSelected ? 'selected' : ''}" data-ua-id="${row.key}">
+            <tr class="facet-row ${row.isSelected ? 'selected' : ''} ${rawRuleRowClass}" data-ua-id="${row.key}">
               <td class="col-label" title="${escapeHtml(row.label)}">
                 <div class="label-with-bar">
                   <div class="pct-bar ${catClass}-bar" style="width:${barW}%"></div>
                   <div class="label-content">
+                    ${rawRuleBtns}
                     <span class="row-subbadge">${escapeHtml(row.sublabel || '')}</span>
                     <span class="primary-label mono-sm">${escapeHtml(row.label)}</span>
                   </div>
@@ -1604,6 +2918,7 @@ class FacetTablesRenderer {
           `;
             })
                 .join('');
+            this.attachUaRuleActionListeners();
             this.uaTableBody.querySelectorAll('.facet-row').forEach((tr) => {
                 tr.addEventListener('click', () => {
                     const uaId = Number(tr.dataset.uaId);
@@ -1614,10 +2929,49 @@ class FacetTablesRenderer {
             });
         }
     }
-    renderRefererTable(rows, tags = []) {
+    attachUaRuleActionListeners() {
+        this.uaTableBody.querySelectorAll('.rule-action-btn').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const el = btn;
+                const decision = el.dataset.ruleDecision;
+                const kind = el.dataset.ruleUaKind;
+                if (!decision)
+                    return;
+                if (kind === 'category') {
+                    const cat = el.dataset.ruleUaCat;
+                    const label = el.dataset.ruleUaLabel || '';
+                    if (cat) {
+                        this.callbacks.onRuleToggleUaCategory?.(cat, label, decision);
+                    }
+                }
+                else {
+                    const uaId = Number(el.dataset.ruleUaId);
+                    const label = el.dataset.ruleUaLabel || '';
+                    const sublabel = el.dataset.ruleUaSublabel || undefined;
+                    if (!isNaN(uaId)) {
+                        this.callbacks.onRuleToggleUaRaw?.(uaId, label, sublabel, decision);
+                    }
+                }
+            });
+        });
+    }
+    renderRefererTable(rows, tags = [], ruleOptions) {
         if (!rows || rows.length === 0) {
             this.refererTableBody.innerHTML = `<tr><td colspan="4" class="empty-cell">No matching Referers</td></tr>`;
             return;
+        }
+        const isRuleMode = ruleOptions?.ruleBuilderMode !== undefined
+            ? ruleOptions.ruleBuilderMode
+            : this.ruleBuilderMode;
+        const activeGroup = ruleOptions?.activeRuleGroup !== undefined
+            ? ruleOptions.activeRuleGroup
+            : this.activeRuleGroup;
+        const refererDecisionByNormKey = new Map();
+        if (isRuleMode && activeGroup) {
+            for (const r of activeGroup.referers) {
+                refererDecisionByNormKey.set((0, tags_1.normalizeRefererKey)(r.key), r.decision);
+            }
         }
         let maxCount = 1;
         for (const r of rows) {
@@ -1629,6 +2983,17 @@ class FacetTablesRenderer {
             const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
             const keyStr = String(row.key);
             const matches = tags.length > 0 ? (0, tags_1.getMatchingTagsForReferer)(keyStr, tags) : [];
+            const refDecision = isRuleMode
+                ? refererDecisionByNormKey.get((0, tags_1.normalizeRefererKey)(keyStr)) ?? null
+                : null;
+            const refRuleRowClass = refDecision === 'allow'
+                ? 'rule-row-allowed'
+                : refDecision === 'block'
+                    ? 'rule-row-blocked'
+                    : '';
+            const refRuleBtns = isRuleMode
+                ? this.renderRuleActionButtonsHtml(refDecision, `data-rule-ref-key="${escapeHtml(keyStr)}"`, keyStr)
+                : '';
             const badgesHtml = matches.length > 0
                 ? `<span class="ref-row-tag-badges">${matches
                     .map((m) => {
@@ -1641,11 +3006,12 @@ class FacetTablesRenderer {
                     .join('')}</span>`
                 : '';
             htmlParts.push(`
-        <tr class="facet-row referer-main-row ${row.isSelected ? 'selected' : ''}" data-ref-key="${escapeHtml(keyStr)}">
+        <tr class="facet-row referer-main-row ${row.isSelected ? 'selected' : ''} ${refRuleRowClass}" data-ref-key="${escapeHtml(keyStr)}">
           <td class="col-label" title="${escapeHtml(row.label)}">
             <div class="label-with-bar">
               <div class="pct-bar ref-pct-bar" style="width:${barW}%"></div>
               <div class="label-content">
+                ${refRuleBtns}
                 <span class="primary-label">${escapeHtml(row.label)}</span>
                 ${badgesHtml}
               </div>
@@ -1656,8 +3022,10 @@ class FacetTablesRenderer {
           <td class="col-bytes">${(0, charts_1.formatBytesCompact)(row.bytes)}</td>
         </tr>
       `);
-            // When a referer row is selected (filtered), render the quick one-click tag bar directly beneath it
-            if (row.isSelected) {
+            // When a referer row is selected (filtered) AND we are NOT in Rule Builder Mode,
+            // render the quick one-click tag bar directly beneath it.
+            // In Rule Builder Mode, suppress this inline tagging bar to avoid UI clutter.
+            if (row.isSelected && !isRuleMode) {
                 const matchByTagId = new Map(matches.map((m) => [m.tagId, m]));
                 const tagPillsHtml = tags.length > 0
                     ? tags
@@ -1703,6 +3071,17 @@ class FacetTablesRenderer {
             }
         }
         this.refererTableBody.innerHTML = htmlParts.join('');
+        this.refererTableBody.querySelectorAll('.rule-action-btn').forEach((btn) => {
+            btn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const el = btn;
+                const decision = el.dataset.ruleDecision;
+                const refKey = el.dataset.ruleRefKey;
+                if (decision && refKey !== undefined) {
+                    this.callbacks.onRuleToggleReferer?.(refKey, decision);
+                }
+            });
+        });
         this.refererTableBody.querySelectorAll('.referer-main-row').forEach((tr) => {
             tr.addEventListener('click', () => {
                 const key = tr.dataset.refKey;
@@ -1808,6 +3187,7 @@ function escapeHtml(str) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.LogViewerApp = void 0;
 const charts_1 = require("./charts");
+const ruleBuilder_1 = require("./ruleBuilder");
 const tables_1 = require("./tables");
 const tags_1 = require("./tags");
 const urlState_1 = require("./urlState");
@@ -1821,7 +3201,10 @@ class LogViewerApp {
     constructor() {
         this.hours = [];
         this.servicesById = new Map();
+        this.serviceEntriesById = new Map();
         this.tagStore = new tags_1.RefererTagStore();
+        this.ruleStore = new ruleBuilder_1.RewriteRuleStore();
+        this.ruleBuilderMode = false;
         this.filter = {
             startHourIdx: 0,
             endHourIdx: 0,
@@ -1976,10 +3359,43 @@ class LogViewerApp {
                 onOpenTagsModal: () => {
                     this.openTagsModal();
                 },
+                onRuleToggleService: (serviceId, label, decision) => {
+                    const entry = this.resolveServiceTargetInfo(serviceId, label);
+                    this.ruleStore.toggleServiceDecision(entry, decision);
+                    this.refreshRuleBuilderUIAndQuery();
+                },
+                onRuleToggleUri: (uriId, stem, decision) => {
+                    this.ruleStore.toggleUriDecision({ uriId, stem }, decision);
+                    this.refreshRuleBuilderUIAndQuery();
+                },
+                onRuleToggleUaCategory: (category, label, decision) => {
+                    this.ruleStore.toggleUserAgentDecision({
+                        key: `cat:${category}`,
+                        kind: 'category',
+                        category,
+                        label: label || UA_CATEGORY_LABELS[category],
+                    }, decision);
+                    this.refreshRuleBuilderUIAndQuery();
+                },
+                onRuleToggleUaRaw: (uaId, label, sublabel, decision) => {
+                    this.ruleStore.toggleUserAgentDecision({
+                        key: `ua:${uaId}`,
+                        kind: 'raw',
+                        uaId,
+                        label,
+                        family: sublabel,
+                    }, decision);
+                    this.refreshRuleBuilderUIAndQuery();
+                },
+                onRuleToggleReferer: (refererKey, decision) => {
+                    this.ruleStore.toggleRefererDecision(refererKey, decision);
+                    this.refreshRuleBuilderUIAndQuery();
+                },
             },
         });
         this.initTimeZoneControls();
         this.renderTagFilterBar();
+        this.syncRuleBuilderModeUI();
     }
     initTimeZoneControls() {
         const localBtn = document.getElementById('btn-tz-local');
@@ -2044,6 +3460,7 @@ class LogViewerApp {
                 const services = msg.services || [];
                 for (const s of services) {
                     this.servicesById.set(s.id, s.label);
+                    this.serviceEntriesById.set(s.id, s);
                 }
                 const stats = msg.stats;
                 this.filter.startHourIdx = 0;
@@ -2381,6 +3798,126 @@ class LogViewerApp {
         });
         document.getElementById('btn-export-all-tags-csv')?.addEventListener('click', () => {
             this.downloadTagsCsv(null);
+        });
+        // Rule Builder Mode toggle & Docked Tray events
+        document.getElementById('btn-toggle-rule-mode')?.addEventListener('click', () => {
+            this.ruleBuilderMode = !this.ruleBuilderMode;
+            this.syncRuleBuilderModeUI();
+            this.triggerQuery();
+        });
+        document.getElementById('btn-exit-rule-mode')?.addEventListener('click', () => {
+            this.ruleBuilderMode = false;
+            this.syncRuleBuilderModeUI();
+            this.triggerQuery();
+        });
+        const trayGroupSelect = document.getElementById('tray-rule-group-select');
+        trayGroupSelect?.addEventListener('change', () => {
+            if (trayGroupSelect.value) {
+                this.ruleStore.setActiveGroupId(trayGroupSelect.value);
+                this.refreshRuleBuilderUIAndQuery();
+            }
+        });
+        document.getElementById('btn-tray-new-group')?.addEventListener('click', () => {
+            const nextNum = this.ruleStore.getGroups().length + 1;
+            const entered = window.prompt('Enter a name for the new Rule Group:', `Rule ${nextNum}: Traffic Policy`);
+            if (entered && entered.trim()) {
+                this.ruleStore.createGroup(entered.trim());
+                this.refreshRuleBuilderUIAndQuery();
+            }
+        });
+        const trayRefModeSelect = document.getElementById('tray-referer-mode-select');
+        trayRefModeSelect?.addEventListener('change', () => {
+            const mode = trayRefModeSelect.value;
+            const active = this.ruleStore.getActiveGroup();
+            this.ruleStore.updateGroup(active.id, { refererHeaderMode: mode });
+            this.refreshRuleBuilderUIAndQuery();
+        });
+        const handleTrayTagDecision = (decision) => {
+            const tagSelect = document.getElementById('tray-referer-tag-select');
+            const tagId = tagSelect?.value || '';
+            if (!tagId)
+                return;
+            const tag = this.tagStore.getTagById(tagId);
+            if (!tag)
+                return;
+            this.ruleStore.toggleRefererTagDecision(tag, decision);
+            this.refreshRuleBuilderUIAndQuery();
+        };
+        document.getElementById('btn-tray-allow-tag')?.addEventListener('click', () => {
+            handleTrayTagDecision('allow');
+        });
+        document.getElementById('btn-tray-block-tag')?.addEventListener('click', () => {
+            handleTrayTagDecision('block');
+        });
+        document.getElementById('btn-tray-clear-group')?.addEventListener('click', () => {
+            this.ruleStore.clearGroupItems();
+            this.refreshRuleBuilderUIAndQuery();
+        });
+        document.getElementById('btn-open-rule-modal')?.addEventListener('click', () => {
+            this.openRuleBuilderModal();
+        });
+        // Rule Builder Modal events
+        document.getElementById('btn-close-rule-modal')?.addEventListener('click', () => {
+            this.closeRuleBuilderModal();
+        });
+        const ruleModalBackdrop = document.getElementById('rule-builder-modal-backdrop');
+        ruleModalBackdrop?.addEventListener('click', (ev) => {
+            if (ev.target === ruleModalBackdrop) {
+                this.closeRuleBuilderModal();
+            }
+        });
+        window.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape' &&
+                ruleModalBackdrop &&
+                !ruleModalBackdrop.classList.contains('hidden')) {
+                this.closeRuleBuilderModal();
+            }
+        });
+        const handleModalCreateRuleGroup = () => {
+            const inp = document.getElementById('input-new-rule-group-name');
+            const customName = inp?.value.trim() || '';
+            this.ruleStore.createGroup(customName || undefined);
+            if (inp)
+                inp.value = '';
+            this.refreshRuleBuilderUIAndQuery();
+        };
+        document
+            .getElementById('btn-modal-create-rule-group')
+            ?.addEventListener('click', handleModalCreateRuleGroup);
+        document
+            .getElementById('input-new-rule-group-name')
+            ?.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                handleModalCreateRuleGroup();
+            }
+        });
+        document.getElementById('btn-copy-rule-xml')?.addEventListener('click', () => {
+            this.copyRuleXmlToClipboard();
+        });
+        document.getElementById('btn-download-rule-xml')?.addEventListener('click', () => {
+            this.downloadRuleXmlFile();
+        });
+        document.getElementById('btn-download-rule-md')?.addEventListener('click', () => {
+            this.downloadRuleMarkdownSummary();
+        });
+        document.getElementById('btn-export-rules-json')?.addEventListener('click', () => {
+            this.downloadRulesJsonBackup();
+        });
+        const importJsonInput = document.getElementById('input-import-rules-json');
+        importJsonInput?.addEventListener('change', async () => {
+            const file = importJsonInput.files?.[0];
+            if (!file)
+                return;
+            try {
+                const text = await file.text();
+                this.ruleStore.importJson(text);
+                importJsonInput.value = '';
+                this.refreshRuleBuilderUIAndQuery();
+            }
+            catch (err) {
+                alert(`Failed to import Rule Groups JSON: ${String(err)}`);
+            }
         });
     }
     setMonthRange(yearMonth) {
@@ -2901,9 +4438,691 @@ class LogViewerApp {
         document.body.removeChild(link);
         URL.revokeObjectURL(url);
     }
+    resolveServiceTargetInfo(serviceId, fallbackLabel) {
+        const known = this.serviceEntriesById.get(serviceId);
+        if (known) {
+            return {
+                serviceId: known.id,
+                label: known.label,
+                folder: known.folder,
+                serviceName: known.serviceName,
+                serviceType: known.serviceType,
+            };
+        }
+        // Fallback parser for "<Folder>/<Service> (<ServiceType>)" or "[System] /path"
+        const lbl = (fallbackLabel || this.servicesById.get(serviceId) || `Service_${serviceId}`).trim();
+        if (lbl.startsWith('[System]')) {
+            const sysPath = lbl.replace(/^\[System\]\s*/, '').trim() || '/';
+            return {
+                serviceId,
+                label: lbl,
+                folder: null,
+                serviceName: sysPath,
+                serviceType: 'System',
+            };
+        }
+        const match = lbl.match(/^(?:([^/]+)\/)?([^\s(]+)\s*\(([^)]+)\)$/);
+        if (match) {
+            return {
+                serviceId,
+                label: lbl,
+                folder: match[1] || null,
+                serviceName: match[2],
+                serviceType: match[3],
+            };
+        }
+        return {
+            serviceId,
+            label: lbl,
+            folder: null,
+            serviceName: lbl,
+            serviceType: 'MapServer',
+        };
+    }
+    getTotalRuleTargetCount() {
+        let total = 0;
+        for (const g of this.ruleStore.getGroups()) {
+            total +=
+                g.services.length +
+                    g.uris.length +
+                    g.userAgents.length +
+                    g.referers.length +
+                    g.refererTags.length;
+        }
+        return total;
+    }
+    syncRuleBuilderModeUI() {
+        const toggleBtn = document.getElementById('btn-toggle-rule-mode');
+        if (toggleBtn) {
+            toggleBtn.classList.toggle('active', this.ruleBuilderMode);
+        }
+        const countPill = document.getElementById('rule-mode-count-pill');
+        if (countPill) {
+            countPill.textContent = String(this.getTotalRuleTargetCount());
+        }
+        // Declutter Referers header in Rule Builder Mode: hide "🏷 Tags & Export" button
+        // while keeping "#referer-tag-filter-bar" visible for slicing traffic by tag
+        const openTagsBtn = document.getElementById('btn-open-tags-modal');
+        if (openTagsBtn) {
+            openTagsBtn.classList.toggle('hidden', this.ruleBuilderMode);
+        }
+        const tray = document.getElementById('rule-builder-tray');
+        if (tray) {
+            tray.classList.toggle('hidden', !this.ruleBuilderMode);
+        }
+        document.body.classList.toggle('rule-builder-active', this.ruleBuilderMode);
+        this.tables.setRuleBuilderState(this.ruleBuilderMode, this.ruleStore.getActiveGroup());
+        this.renderRuleBuilderTray();
+    }
+    refreshRuleBuilderUIAndQuery() {
+        this.syncRuleBuilderModeUI();
+        this.renderRuleBuilderModal();
+        this.triggerQuery();
+    }
+    renderRuleBuilderTray() {
+        const groups = this.ruleStore.getGroups();
+        const activeGroup = this.ruleStore.getActiveGroup();
+        const groupSelect = document.getElementById('tray-rule-group-select');
+        if (groupSelect) {
+            groupSelect.innerHTML = groups
+                .map((g) => {
+                const itemCount = g.services.length +
+                    g.uris.length +
+                    g.userAgents.length +
+                    g.referers.length +
+                    g.refererTags.length;
+                return `<option value="${(0, tables_1.escapeHtml)(g.id)}" ${g.id === activeGroup.id ? 'selected' : ''}>${(0, tables_1.escapeHtml)(g.name)} (${itemCount})</option>`;
+            })
+                .join('');
+        }
+        const refModeSelect = document.getElementById('tray-referer-mode-select');
+        if (refModeSelect) {
+            refModeSelect.value = activeGroup.refererHeaderMode;
+        }
+        // Populate saved Referer Tags dropdown in tray for quick one-click Allow/Block Tag assignment
+        const tagQuickWrap = document.getElementById('tray-tag-quick-wrap');
+        const tagSelect = document.getElementById('tray-referer-tag-select');
+        const allTags = this.tagStore.getTags();
+        if (tagQuickWrap && tagSelect) {
+            if (allTags.length === 0) {
+                tagQuickWrap.classList.add('hidden');
+            }
+            else {
+                tagQuickWrap.classList.remove('hidden');
+                const prevVal = tagSelect.value;
+                tagSelect.innerHTML = allTags
+                    .map((t) => {
+                    const existing = activeGroup.refererTags.find((rt) => rt.tagId === t.id);
+                    const statusSuffix = existing ? ` [${existing.decision.toUpperCase()}]` : '';
+                    return `<option value="${(0, tables_1.escapeHtml)(t.id)}">🏷 ${(0, tables_1.escapeHtml)(t.name)} (${t.items.length})${statusSuffix}</option>`;
+                })
+                    .join('');
+                if (prevVal && allTags.some((t) => t.id === prevVal)) {
+                    tagSelect.value = prevVal;
+                }
+            }
+        }
+        // Active group Allow / Block item counts
+        const summaryEl = document.getElementById('tray-group-summary');
+        if (summaryEl) {
+            const allowCount = activeGroup.services.filter((s) => s.decision === 'allow').length +
+                activeGroup.uris.filter((u) => u.decision === 'allow').length +
+                activeGroup.userAgents.filter((ua) => ua.decision === 'allow').length +
+                activeGroup.referers.filter((r) => r.decision === 'allow').length +
+                activeGroup.refererTags.filter((rt) => rt.decision === 'allow').length;
+            const blockCount = activeGroup.services.filter((s) => s.decision === 'block').length +
+                activeGroup.uris.filter((u) => u.decision === 'block').length +
+                activeGroup.userAgents.filter((ua) => ua.decision === 'block').length +
+                activeGroup.referers.filter((r) => r.decision === 'block').length +
+                activeGroup.refererTags.filter((rt) => rt.decision === 'block').length;
+            summaryEl.innerHTML = `
+        <span class="tray-summary-pill allow" title="Items marked Allow in ${(0, tables_1.escapeHtml)(activeGroup.name)}">✓ Allow: ${allowCount}</span>
+        <span class="tray-summary-pill block" title="Items marked Block (403) in ${(0, tables_1.escapeHtml)(activeGroup.name)}">✕ Block: ${blockCount}</span>
+      `;
+        }
+        // Live traffic impact simulation badge
+        const impactEl = document.getElementById('tray-impact-badge');
+        if (impactEl) {
+            const impact = this.lastQueryResult?.ruleImpact;
+            if (impact && impact.totalEvaluatedRequests > 0) {
+                impactEl.textContent = `Would Block (403): ${impact.blockedRequests.toLocaleString()} reqs (${impact.blockedPercent.toFixed(1)}% • ${(0, charts_1.formatBytesCompact)(impact.blockedBytes)})`;
+            }
+            else {
+                impactEl.textContent = 'Simulated Impact: 0 blocked';
+            }
+        }
+    }
+    openRuleBuilderModal() {
+        const modal = document.getElementById('rule-builder-modal-backdrop');
+        if (modal) {
+            modal.classList.remove('hidden');
+            this.renderRuleBuilderModal();
+        }
+    }
+    closeRuleBuilderModal() {
+        const modal = document.getElementById('rule-builder-modal-backdrop');
+        if (modal) {
+            modal.classList.add('hidden');
+        }
+    }
+    renderRuleBuilderModal() {
+        const modal = document.getElementById('rule-builder-modal-backdrop');
+        if (!modal || modal.classList.contains('hidden'))
+            return;
+        const groups = this.ruleStore.getGroups();
+        const activeGroup = this.ruleStore.getActiveGroup();
+        const allTags = this.tagStore.getTags();
+        const impact = this.lastQueryResult?.ruleImpact;
+        // 1. Render Rule Group Tabs
+        const tabsEl = document.getElementById('rule-modal-group-tabs');
+        if (tabsEl) {
+            tabsEl.innerHTML = groups
+                .map((g) => {
+                const itemCount = g.services.length +
+                    g.uris.length +
+                    g.userAgents.length +
+                    g.referers.length +
+                    g.refererTags.length;
+                const grpImpact = impact?.byGroupId[g.id];
+                const blockedSub = grpImpact && grpImpact.blockedRequests > 0
+                    ? ` • ${grpImpact.blockedRequests.toLocaleString()} blocked`
+                    : '';
+                return `<button type="button" class="modal-tag-tab ${g.id === activeGroup.id ? 'active' : ''}" data-rule-group-tab="${(0, tables_1.escapeHtml)(g.id)}">
+            <span>${g.enabled ? '🟢' : '⚪'} ${(0, tables_1.escapeHtml)(g.name)}</span>
+            <span class="tag-pill-count">(${itemCount}${blockedSub})</span>
+          </button>`;
+            })
+                .join('');
+            tabsEl.querySelectorAll('[data-rule-group-tab]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const gId = btn.dataset.ruleGroupTab;
+                    if (gId) {
+                        this.ruleStore.setActiveGroupId(gId);
+                        this.syncRuleBuilderModeUI();
+                        this.renderRuleBuilderModal();
+                    }
+                });
+            });
+        }
+        // 2. Render Active Rule Group Config & Safety Toggles
+        const configEl = document.getElementById('rule-modal-active-group-config');
+        if (configEl) {
+            configEl.innerHTML = `
+        <div class="rule-config-left">
+          <label class="checkbox-label" title="Enable or disable this Rule Group in XML output and traffic impact simulation">
+            <input type="checkbox" id="modal-rule-enabled" ${activeGroup.enabled ? 'checked' : ''} />
+            <span>Enabled</span>
+          </label>
+          <input type="text" id="modal-rule-name-input" class="facet-search" value="${(0, tables_1.escapeHtml)(activeGroup.name)}" maxlength="60" style="width: 220px;" title="Rule Group Name" />
+          <button type="button" id="btn-modal-save-rule-name" class="pill-btn">Rename</button>
+
+          <label class="rule-tray-field-label" for="modal-rule-ref-mode">Default Referer Match:</label>
+          <select id="modal-rule-ref-mode" class="rule-tray-select">
+            <option value="both" ${activeGroup.refererHeaderMode === 'both' ? 'selected' : ''}>Referer or Origin (Both)</option>
+            <option value="referer" ${activeGroup.refererHeaderMode === 'referer' ? 'selected' : ''}>Referer Only ({HTTP_REFERER})</option>
+            <option value="origin" ${activeGroup.refererHeaderMode === 'origin' ? 'selected' : ''}>Origin Only ({HTTP_ORIGIN})</option>
+          </select>
+        </div>
+
+        <div class="rule-config-right">
+          <label class="checkbox-label" title="Exempt HTTP OPTIONS CORS preflight requests from 403 blocks">
+            <input type="checkbox" id="modal-rule-exempt-options" ${activeGroup.exemptOptionsRequests ? 'checked' : ''} />
+            <span>Exempt CORS OPTIONS</span>
+          </label>
+          <label class="checkbox-label" title="Exempt ELB-HealthChecker, UptimeRobot, and /arcgis/rest/info/healthCheck probes">
+            <input type="checkbox" id="modal-rule-exempt-health" ${activeGroup.exemptHealthChecks ? 'checked' : ''} />
+            <span>Exempt Health Checks</span>
+          </label>
+          <label class="checkbox-label" title="Allow requests with an empty/direct '-' Referer when enforcing a Referer allowlist">
+            <input type="checkbox" id="modal-rule-allow-empty-ref" ${activeGroup.allowEmptyReferer ? 'checked' : ''} />
+            <span>Allow Empty Referer (-)</span>
+          </label>
+          <button type="button" id="btn-modal-clear-group" class="pill-btn" title="Remove all targets from this Rule Group">Clear Items</button>
+          <button type="button" id="btn-modal-delete-group" class="btn-danger-sm" title="Delete this Rule Group">Delete Group</button>
+        </div>
+      `;
+            document.getElementById('modal-rule-enabled')?.addEventListener('change', (ev) => {
+                const checked = ev.target.checked;
+                this.ruleStore.updateGroup(activeGroup.id, { enabled: checked });
+                this.refreshRuleBuilderUIAndQuery();
+            });
+            const saveRuleName = () => {
+                const inp = document.getElementById('modal-rule-name-input');
+                const val = inp?.value.trim() || '';
+                if (val) {
+                    this.ruleStore.updateGroup(activeGroup.id, { name: val });
+                    this.refreshRuleBuilderUIAndQuery();
+                }
+            };
+            document.getElementById('btn-modal-save-rule-name')?.addEventListener('click', saveRuleName);
+            document.getElementById('modal-rule-name-input')?.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    saveRuleName();
+                }
+            });
+            document.getElementById('modal-rule-ref-mode')?.addEventListener('change', (ev) => {
+                const mode = ev.target.value;
+                this.ruleStore.updateGroup(activeGroup.id, { refererHeaderMode: mode });
+                this.refreshRuleBuilderUIAndQuery();
+            });
+            document.getElementById('modal-rule-exempt-options')?.addEventListener('change', (ev) => {
+                const checked = ev.target.checked;
+                this.ruleStore.updateGroup(activeGroup.id, { exemptOptionsRequests: checked });
+                this.refreshRuleBuilderUIAndQuery();
+            });
+            document.getElementById('modal-rule-exempt-health')?.addEventListener('change', (ev) => {
+                const checked = ev.target.checked;
+                this.ruleStore.updateGroup(activeGroup.id, { exemptHealthChecks: checked });
+                this.refreshRuleBuilderUIAndQuery();
+            });
+            document.getElementById('modal-rule-allow-empty-ref')?.addEventListener('change', (ev) => {
+                const checked = ev.target.checked;
+                this.ruleStore.updateGroup(activeGroup.id, { allowEmptyReferer: checked });
+                this.refreshRuleBuilderUIAndQuery();
+            });
+            document.getElementById('btn-modal-clear-group')?.addEventListener('click', () => {
+                this.ruleStore.clearGroupItems(activeGroup.id);
+                this.refreshRuleBuilderUIAndQuery();
+            });
+            document.getElementById('btn-modal-delete-group')?.addEventListener('click', () => {
+                this.ruleStore.deleteGroup(activeGroup.id);
+                this.refreshRuleBuilderUIAndQuery();
+            });
+        }
+        // 3. Render Left Panel: Categorized Allow / Block Targets for Active Rule Group
+        const itemsPanel = document.getElementById('rule-modal-items-panel');
+        if (itemsPanel) {
+            // Dimension 1: Services & URIs
+            const serviceAndUriChips = [];
+            for (const s of activeGroup.services) {
+                serviceAndUriChips.push(`
+          <div class="rule-target-chip ${s.decision}">
+            <div class="rule-chip-left">
+              <span class="rule-decision-badge ${s.decision}">${s.decision}</span>
+              <strong>Service:</strong>
+              <span>${(0, tables_1.escapeHtml)(s.label)}</span>
+              <span class="row-subbadge">REST + arcgisoutput</span>
+            </div>
+            <div class="rule-chip-right">
+              <button type="button" class="pill-btn" data-flip-service="${s.serviceId}" data-next-decision="${s.decision === 'allow' ? 'block' : 'allow'}">Switch to ${s.decision === 'allow' ? 'Block' : 'Allow'}</button>
+              <button type="button" class="btn-danger-sm" data-remove-service="${s.serviceId}">Remove</button>
+            </div>
+          </div>
+        `);
+            }
+            for (const u of activeGroup.uris) {
+                serviceAndUriChips.push(`
+          <div class="rule-target-chip ${u.decision}">
+            <div class="rule-chip-left">
+              <span class="rule-decision-badge ${u.decision}">${u.decision}</span>
+              <strong>URI Stem:</strong>
+              <span class="mono-sm">${(0, tables_1.escapeHtml)(u.stem)}</span>
+            </div>
+            <div class="rule-chip-right">
+              <button type="button" class="pill-btn" data-flip-uri="${u.uriId}" data-next-decision="${u.decision === 'allow' ? 'block' : 'allow'}">Switch to ${u.decision === 'allow' ? 'Block' : 'Allow'}</button>
+              <button type="button" class="btn-danger-sm" data-remove-uri="${u.uriId}">Remove</button>
+            </div>
+          </div>
+        `);
+            }
+            // Dimension 2: Referers & Referer Tags (with Base URL preview & per-item Referer/Origin mode)
+            const refAndTagChips = [];
+            for (const rt of activeGroup.refererTags) {
+                const tagObj = allTags.find((t) => t.id === rt.tagId || t.name === rt.tagName);
+                const expanded = tagObj ? (0, ruleBuilder_1.expandRefererTagToBasePatterns)(tagObj) : [];
+                const baseUrlsText = expanded.map((e) => e.baseUrl).join(', ') || '(No domains in tag)';
+                const curMode = rt.headerMode || '';
+                refAndTagChips.push(`
+          <div class="rule-target-chip ${rt.decision}">
+            <div class="rule-chip-left">
+              <span class="rule-decision-badge ${rt.decision}">${rt.decision}</span>
+              <strong>🏷 Tag: ${(0, tables_1.escapeHtml)(rt.tagName)}</strong>
+              <span class="rule-chip-base-url" title="Expanded Base URLs in IIS Policy">→ ${(0, tables_1.escapeHtml)(baseUrlsText)}</span>
+            </div>
+            <div class="rule-chip-right">
+              <select class="rule-tray-select" data-tag-header-mode="${(0, tables_1.escapeHtml)(rt.tagId)}" title="Header matching mode for this Referer Tag">
+                <option value="" ${curMode === '' ? 'selected' : ''}>Default (${(0, tables_1.escapeHtml)(activeGroup.refererHeaderMode)})</option>
+                <option value="both" ${curMode === 'both' ? 'selected' : ''}>Referer or Origin (Both)</option>
+                <option value="referer" ${curMode === 'referer' ? 'selected' : ''}>Referer Only</option>
+                <option value="origin" ${curMode === 'origin' ? 'selected' : ''}>Origin Only</option>
+              </select>
+              <button type="button" class="pill-btn" data-flip-ref-tag="${(0, tables_1.escapeHtml)(rt.tagId)}" data-flip-ref-tag-name="${(0, tables_1.escapeHtml)(rt.tagName)}" data-next-decision="${rt.decision === 'allow' ? 'block' : 'allow'}">Switch to ${rt.decision === 'allow' ? 'Block' : 'Allow'}</button>
+              <button type="button" class="btn-danger-sm" data-remove-ref-tag="${(0, tables_1.escapeHtml)(rt.tagId)}">Remove</button>
+            </div>
+          </div>
+        `);
+            }
+            for (const r of activeGroup.referers) {
+                const expanded = (0, ruleBuilder_1.expandRefererKeyToBasePattern)(r.key);
+                const curMode = r.headerMode || '';
+                refAndTagChips.push(`
+          <div class="rule-target-chip ${r.decision}">
+            <div class="rule-chip-left">
+              <span class="rule-decision-badge ${r.decision}">${r.decision}</span>
+              <strong>Referer:</strong>
+              <span>${(0, tables_1.escapeHtml)(r.key)}</span>
+              <span class="rule-chip-base-url" title="Canonical Base URL in IIS Policy">(${(0, tables_1.escapeHtml)(expanded.baseUrl)})</span>
+            </div>
+            <div class="rule-chip-right">
+              <select class="rule-tray-select" data-ref-header-mode="${(0, tables_1.escapeHtml)(r.key)}" title="Match this domain against HTTP_REFERER, HTTP_ORIGIN, or both">
+                <option value="" ${curMode === '' ? 'selected' : ''}>Default (${(0, tables_1.escapeHtml)(activeGroup.refererHeaderMode)})</option>
+                <option value="both" ${curMode === 'both' ? 'selected' : ''}>Referer or Origin (Both)</option>
+                <option value="referer" ${curMode === 'referer' ? 'selected' : ''}>Referer Only</option>
+                <option value="origin" ${curMode === 'origin' ? 'selected' : ''}>Origin Only</option>
+              </select>
+              <button type="button" class="pill-btn" data-flip-ref="${(0, tables_1.escapeHtml)(r.key)}" data-next-decision="${r.decision === 'allow' ? 'block' : 'allow'}">Switch to ${r.decision === 'allow' ? 'Block' : 'Allow'}</button>
+              <button type="button" class="btn-danger-sm" data-remove-ref="${(0, tables_1.escapeHtml)(r.key)}">Remove</button>
+            </div>
+          </div>
+        `);
+            }
+            // Dimension 3: User-Agents
+            const uaChips = [];
+            for (const ua of activeGroup.userAgents) {
+                const kindBadge = ua.kind === 'category' ? 'Category' : ua.family || 'Raw UA';
+                uaChips.push(`
+          <div class="rule-target-chip ${ua.decision}">
+            <div class="rule-chip-left">
+              <span class="rule-decision-badge ${ua.decision}">${ua.decision}</span>
+              <span class="row-subbadge">${(0, tables_1.escapeHtml)(kindBadge)}</span>
+              <span class="mono-sm">${(0, tables_1.escapeHtml)(ua.label)}</span>
+            </div>
+            <div class="rule-chip-right">
+              <button type="button" class="pill-btn" data-flip-ua="${(0, tables_1.escapeHtml)(ua.key)}" data-next-decision="${ua.decision === 'allow' ? 'block' : 'allow'}">Switch to ${ua.decision === 'allow' ? 'Block' : 'Allow'}</button>
+              <button type="button" class="btn-danger-sm" data-remove-ua="${(0, tables_1.escapeHtml)(ua.key)}">Remove</button>
+            </div>
+          </div>
+        `);
+            }
+            const tagOptionsHtml = allTags.length > 0
+                ? `<div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px;">
+              <select id="modal-quick-add-tag-select" class="rule-tray-select">
+                ${allTags
+                    .map((t) => `<option value="${(0, tables_1.escapeHtml)(t.id)}">🏷 Tag: ${(0, tables_1.escapeHtml)(t.name)} (${t.items.length} items)</option>`)
+                    .join('')}
+              </select>
+              <button type="button" id="btn-modal-allow-tag" class="rule-action-btn allow-btn">✓ Allow Tag</button>
+              <button type="button" id="btn-modal-block-tag" class="rule-action-btn block-btn">✕ Block Tag</button>
+            </div>`
+                : '';
+            itemsPanel.innerHTML = `
+        <div class="rule-dimension-box">
+          <div class="rule-dimension-header">
+            <span class="rule-dimension-title">1. Target URIs &amp; ArcGIS Services</span>
+            <span class="rule-dimension-hint">${serviceAndUriChips.length === 0
+                ? 'Global Scope (.*) — or click [Allow]/[Block] on any Service/URI row'
+                : `${serviceAndUriChips.length} selected`}</span>
+          </div>
+          <div class="rule-items-list">
+            ${serviceAndUriChips.length > 0
+                ? serviceAndUriChips.join('')
+                : `<span class="quick-tag-empty">No specific Services/URIs selected — rules in this group apply globally (<code>.*</code>) unless you mark Services/URIs as Allow or Block.</span>`}
+          </div>
+        </div>
+
+        <div class="rule-dimension-box">
+          <div class="rule-dimension-header">
+            <span class="rule-dimension-title">2. Referers, Origins &amp; Referer Tags</span>
+            <span class="rule-dimension-hint">Expanded to Base URLs • ${(0, ruleBuilder_1.formatRefererHeaderModeLabel)(activeGroup.refererHeaderMode)}</span>
+          </div>
+          <div class="rule-items-list">
+            ${refAndTagChips.length > 0
+                ? refAndTagChips.join('')
+                : `<span class="quick-tag-empty">No Referer or Origin restrictions in this group.</span>`}
+          </div>
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px;">
+            <input type="text" id="modal-quick-add-ref-input" class="facet-search" placeholder="Add domain or URL (e.g. conservation.ca.gov)..." style="width: 230px;" />
+            <button type="button" id="btn-modal-allow-ref" class="rule-action-btn allow-btn">✓ Allow Domain</button>
+            <button type="button" id="btn-modal-block-ref" class="rule-action-btn block-btn">✕ Block Domain</button>
+          </div>
+          ${tagOptionsHtml}
+        </div>
+
+        <div class="rule-dimension-box">
+          <div class="rule-dimension-header">
+            <span class="rule-dimension-title">3. User-Agents ("Unless" Exceptions &amp; Allowlists)</span>
+            <span class="rule-dimension-hint">${uaChips.length} selected</span>
+          </div>
+          <div class="rule-items-list">
+            ${uaChips.length > 0
+                ? uaChips.join('')
+                : `<span class="quick-tag-empty">No User-Agent restrictions in this group. Click [Block] on any User-Agent row (e.g. Trove/1.0 or Bots/Scripts) to add an "unless" block rule.</span>`}
+          </div>
+        </div>
+      `;
+            // Attach item chip listeners inside itemsPanel
+            itemsPanel.querySelectorAll('[data-flip-service]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const el = btn;
+                    const sId = Number(el.dataset.flipService);
+                    const nextDec = el.dataset.nextDecision;
+                    const existing = activeGroup.services.find((s) => s.serviceId === sId);
+                    if (existing && nextDec) {
+                        this.ruleStore.toggleServiceDecision(existing, nextDec, activeGroup.id);
+                        this.refreshRuleBuilderUIAndQuery();
+                    }
+                });
+            });
+            itemsPanel.querySelectorAll('[data-remove-service]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const sId = Number(btn.dataset.removeService);
+                    this.ruleStore.removeServiceTarget(sId, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            itemsPanel.querySelectorAll('[data-flip-uri]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const el = btn;
+                    const uId = Number(el.dataset.flipUri);
+                    const nextDec = el.dataset.nextDecision;
+                    const existing = activeGroup.uris.find((u) => u.uriId === uId);
+                    if (existing && nextDec) {
+                        this.ruleStore.toggleUriDecision(existing, nextDec, activeGroup.id);
+                        this.refreshRuleBuilderUIAndQuery();
+                    }
+                });
+            });
+            itemsPanel.querySelectorAll('[data-remove-uri]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const uId = Number(btn.dataset.removeUri);
+                    this.ruleStore.removeUriTarget(uId, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            itemsPanel.querySelectorAll('[data-ref-header-mode]').forEach((sel) => {
+                sel.addEventListener('change', () => {
+                    const el = sel;
+                    const refKey = el.dataset.refHeaderMode || '';
+                    const val = (el.value || undefined);
+                    this.ruleStore.setRefererHeaderModeForItem(refKey, val, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            itemsPanel.querySelectorAll('[data-flip-ref]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const el = btn;
+                    const refKey = el.dataset.flipRef || '';
+                    const nextDec = el.dataset.nextDecision;
+                    if (refKey && nextDec) {
+                        this.ruleStore.toggleRefererDecision(refKey, nextDec, undefined, activeGroup.id);
+                        this.refreshRuleBuilderUIAndQuery();
+                    }
+                });
+            });
+            itemsPanel.querySelectorAll('[data-remove-ref]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const refKey = btn.dataset.removeRef || '';
+                    this.ruleStore.removeRefererTarget(refKey, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            itemsPanel.querySelectorAll('[data-tag-header-mode]').forEach((sel) => {
+                sel.addEventListener('change', () => {
+                    const el = sel;
+                    const tagId = el.dataset.tagHeaderMode || '';
+                    const val = (el.value || undefined);
+                    this.ruleStore.setRefererTagHeaderModeForItem(tagId, val, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            itemsPanel.querySelectorAll('[data-flip-ref-tag]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const el = btn;
+                    const tagId = el.dataset.flipRefTag || '';
+                    const tagName = el.dataset.flipRefTagName || tagId;
+                    const nextDec = el.dataset.nextDecision;
+                    if (tagId && nextDec) {
+                        this.ruleStore.toggleRefererTagDecision({ id: tagId, name: tagName }, nextDec, undefined, activeGroup.id);
+                        this.refreshRuleBuilderUIAndQuery();
+                    }
+                });
+            });
+            itemsPanel.querySelectorAll('[data-remove-ref-tag]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const tagId = btn.dataset.removeRefTag || '';
+                    this.ruleStore.removeRefererTagTarget(tagId, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            itemsPanel.querySelectorAll('[data-flip-ua]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const el = btn;
+                    const uaKey = el.dataset.flipUa || '';
+                    const nextDec = el.dataset.nextDecision;
+                    const existing = activeGroup.userAgents.find((u) => u.key === uaKey);
+                    if (existing && nextDec) {
+                        this.ruleStore.toggleUserAgentDecision(existing, nextDec, activeGroup.id);
+                        this.refreshRuleBuilderUIAndQuery();
+                    }
+                });
+            });
+            itemsPanel.querySelectorAll('[data-remove-ua]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const uaKey = btn.dataset.removeUa || '';
+                    this.ruleStore.removeUserAgentTarget(uaKey, activeGroup.id);
+                    this.refreshRuleBuilderUIAndQuery();
+                });
+            });
+            const addManualRef = (decision) => {
+                const inp = document.getElementById('modal-quick-add-ref-input');
+                const key = inp?.value.trim() || '';
+                if (!key)
+                    return;
+                this.ruleStore.toggleRefererDecision(key, decision, undefined, activeGroup.id);
+                if (inp)
+                    inp.value = '';
+                this.refreshRuleBuilderUIAndQuery();
+            };
+            document.getElementById('btn-modal-allow-ref')?.addEventListener('click', () => {
+                addManualRef('allow');
+            });
+            document.getElementById('btn-modal-block-ref')?.addEventListener('click', () => {
+                addManualRef('block');
+            });
+            const addModalTag = (decision) => {
+                const sel = document.getElementById('modal-quick-add-tag-select');
+                const tagId = sel?.value || '';
+                const tag = this.tagStore.getTagById(tagId);
+                if (!tag)
+                    return;
+                this.ruleStore.toggleRefererTagDecision(tag, decision, undefined, activeGroup.id);
+                this.refreshRuleBuilderUIAndQuery();
+            };
+            document.getElementById('btn-modal-allow-tag')?.addEventListener('click', () => {
+                addModalTag('allow');
+            });
+            document.getElementById('btn-modal-block-tag')?.addEventListener('click', () => {
+                addModalTag('block');
+            });
+        }
+        // 4. Render Right Panel: Simulated Impact & Live IIS XML Code
+        const impactSubEl = document.getElementById('rule-modal-impact-summary');
+        if (impactSubEl) {
+            if (impact && impact.totalEvaluatedRequests > 0) {
+                impactSubEl.textContent = `Simulated Impact (Active Filter): Would Block ${impact.blockedRequests.toLocaleString()} reqs (${impact.blockedPercent.toFixed(2)}%, ${(0, charts_1.formatBytesCompact)(impact.blockedBytes)}) • Would Allow ${impact.allowedRequests.toLocaleString()} reqs`;
+            }
+            else {
+                impactSubEl.textContent = 'Simulated Impact: 0 requests blocked';
+            }
+        }
+        const xmlCodeEl = document.getElementById('rule-modal-xml-code');
+        if (xmlCodeEl) {
+            xmlCodeEl.textContent = (0, ruleBuilder_1.generateIisRewriteXml)(groups, allTags, {
+                includeWebConfigWrapper: true,
+            });
+        }
+    }
+    async copyRuleXmlToClipboard() {
+        const xml = (0, ruleBuilder_1.generateIisRewriteXml)(this.ruleStore.getGroups(), this.tagStore.getTags(), {
+            includeWebConfigWrapper: true,
+        });
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+                await navigator.clipboard.writeText(xml);
+                copied = true;
+            }
+            catch {
+                copied = false;
+            }
+        }
+        if (!copied) {
+            const ta = document.createElement('textarea');
+            ta.value = xml;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+                document.execCommand('copy');
+            }
+            catch {
+                // Ignore copy fallback errors
+            }
+            document.body.removeChild(ta);
+        }
+        const copyBtn = document.getElementById('btn-copy-rule-xml');
+        if (copyBtn) {
+            copyBtn.textContent = '✓ XML Copied!';
+            window.setTimeout(() => {
+                copyBtn.textContent = '📋 Copy XML';
+            }, 2000);
+        }
+    }
+    triggerTextDownload(filename, content, mimeType) {
+        const blob = new Blob([content], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+    }
+    downloadRuleXmlFile() {
+        const xml = (0, ruleBuilder_1.generateIisRewriteXml)(this.ruleStore.getGroups(), this.tagStore.getTags(), {
+            includeWebConfigWrapper: true,
+        });
+        const dateSlug = new Date().toISOString().slice(0, 10);
+        this.triggerTextDownload(`iis-rewrite-rules-${dateSlug}.web.config`, xml, 'application/xml;charset=utf-8;');
+    }
+    downloadRuleMarkdownSummary() {
+        const md = (0, ruleBuilder_1.generatePolicySummaryMarkdown)(this.ruleStore.getGroups(), this.tagStore.getTags(), this.lastQueryResult?.ruleImpact);
+        const dateSlug = new Date().toISOString().slice(0, 10);
+        this.triggerTextDownload(`iis-traffic-policy-summary-${dateSlug}.md`, md, 'text/markdown;charset=utf-8;');
+    }
+    downloadRulesJsonBackup() {
+        const json = this.ruleStore.exportJson();
+        const dateSlug = new Date().toISOString().slice(0, 10);
+        this.triggerTextDownload(`iis-rewrite-rule-groups-${dateSlug}.json`, json, 'application/json;charset=utf-8;');
+    }
     triggerQuery() {
         this.syncTagFilterState();
         this.filter.displayTimeZone = this.getEffectiveTimeZone();
+        this.filter.ruleGroups = this.ruleStore.getGroups();
+        this.filter.refererTags = this.tagStore.getTags();
         this.syncUrlHash();
         this.requestCounter++;
         this.renderActiveFilterChips();
@@ -2939,12 +5158,15 @@ class LogViewerApp {
         const shortTz = (0, urlState_1.getTimeZoneShortName)(effectiveTz, this.hours[this.filter.startHourIdx] || this.hours[0]);
         this.charts.renderTimeSeries(res.timeSeries, res.timeGranularity, this.timeSeriesMetric);
         this.charts.renderHistograms(res.hourOfDayHistogram, res.dayOfWeekHistogram, res.statusBreakdown, this.filter.selectedStatuses, shortTz);
-        // Render facet tables
+        // Render facet tables (syncing current Rule Builder Mode state)
+        this.tables.setRuleBuilderState(this.ruleBuilderMode, this.ruleStore.getActiveGroup());
         this.tables.renderUriTable(res.uriRows, this.filter.uriMode);
         this.tables.renderUaTable(res.uaRows, this.filter.uaMode);
         this.tables.renderRefererTable(res.refererRows, this.tagStore.getTags());
         this.renderTagFilterBar();
         this.renderTagsModal();
+        this.renderRuleBuilderTray();
+        this.renderRuleBuilderModal();
     }
     renderActiveFilterChips() {
         const container = document.getElementById('active-filter-chips');

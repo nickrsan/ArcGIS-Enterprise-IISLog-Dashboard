@@ -34,6 +34,9 @@ Designed to analyze ~6.5 GB (105 days, ~15.9M+ requests) of log data in real tim
 - **Shareable URL Hash Anchors (`🔗 Share Link`)**:
   - Every filter change, time window selection, timezone mode, rollup toggle, and search term is synchronized to the URL `#...` anchor.
   - Click **🔗 Share Link** in the filter bar to copy a deep link that opens directly to the same filtered data view.
+- **IIS URL Rewrite Rule Builder Mode (`🛡️ Rule Builder`)**:
+  - Toggle **🛡️ Rule Builder** in the top filter bar to reveal one-click **`✓ Allow`** and **`✕ Block`** action buttons on every row in the **URIs & ArcGIS Services**, **User-Agents**, and **Referers** tables (plus saved **Referer Tags**), while hiding Referer inline tagging controls so the UI stays clean and keeping the **Filter by Tag** bar active.
+  - Organize multiple named **Rule Groups** (e.g., *"Allow Service X if Referer/Origin is Y, unless User-Agent is Z"*), choose whether allowed/blocked referers match **`Referer or Origin` (`{HTTP_REFERER}` + `{HTTP_ORIGIN}`)**, **`Referer Only`**, or **`Origin Only`**, automatically expand **Referer Tags** into canonical base URLs in the policy, preview live simulated traffic impact (`Would Block (403): X requests / Y MB`), and copy or download IIS `web.config` XML, Markdown policy summaries, or JSON backups.
 - **Global Filters & Cross-Faceting**:
   - Filter by date/hour window, quick range presets (`All 105d`, `Last 30d`, `Last 7d`, `Sep`, `Oct`, `Nov`, `Dec`), HTTP status classes (`2xx`, `3xx`, `4xx`, `5xx`), **Exclude Health Checks**, or click any row in any table/chart to cross-filter the entire dashboard.
 - **On-Demand Raw W3C Logs Inspector**:

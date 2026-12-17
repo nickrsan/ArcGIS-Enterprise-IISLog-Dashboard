@@ -372,6 +372,12 @@ class CubeQueryEngine {
         const tzLookup = this.getTimeZoneLookup(filter.displayTimeZone);
         const hourOfDayByHourIdx = tzLookup.hourOfDay;
         const dayOfWeekByHourIdx = tzLookup.dayOfWeek;
+        const compiledRules = filter.ruleGroups && filter.ruleGroups.length > 0
+            ? this.compileRuleGroups(filter.ruleGroups, filter.refererTags || [])
+            : [];
+        const hasCompiledRules = compiledRules.length > 0;
+        let simBlockedRequests = 0;
+        let simBlockedBytes = 0;
         for (let i = startRow; i < rowCount; i++) {
             const h = colHourIdx[i];
             if (h > endHour) {
@@ -404,6 +410,53 @@ class CubeQueryEngine {
             totalRequests += c;
             totalBytes += b;
             totalTimeMs += t;
+            if (hasCompiledRules) {
+                const isHealthTuple = (colFlags[i] & 1) !== 0;
+                for (let gIdx = 0; gIdx < compiledRules.length; gIdx++) {
+                    const cg = compiledRules[gIdx];
+                    if (cg.exemptHealthChecks && isHealthTuple) {
+                        continue;
+                    }
+                    if (cg.unconditionalBlockUriMask !== null && cg.unconditionalBlockUriMask[uId] === 1) {
+                        if (cg.explicitAllowUaOverrideMask === null || cg.explicitAllowUaOverrideMask[aId] === 0) {
+                            cg.matchedScopeRequests += c;
+                            cg.blockedRequests += c;
+                            cg.blockedBytes += b;
+                            simBlockedRequests += c;
+                            simBlockedBytes += b;
+                            break;
+                        }
+                    }
+                    if (cg.scopeUriMask === null || cg.scopeUriMask[uId] === 1) {
+                        cg.matchedScopeRequests += c;
+                        if ((cg.blockedUaMask !== null && cg.blockedUaMask[aId] === 1) ||
+                            (cg.blockedRefMask !== null && cg.blockedRefMask[rId] === 1)) {
+                            cg.blockedRequests += c;
+                            cg.blockedBytes += b;
+                            simBlockedRequests += c;
+                            simBlockedBytes += b;
+                            break;
+                        }
+                        if (cg.allowedRefMask !== null && cg.allowedRefMask[rId] === 0) {
+                            cg.blockedRequests += c;
+                            cg.blockedBytes += b;
+                            simBlockedRequests += c;
+                            simBlockedBytes += b;
+                            break;
+                        }
+                        if (cg.allowedUaMask !== null && cg.allowedUaMask[aId] === 0) {
+                            cg.blockedRequests += c;
+                            cg.blockedBytes += b;
+                            simBlockedRequests += c;
+                            simBlockedBytes += b;
+                            break;
+                        }
+                        if (cg.isPureAllowEndpointRule) {
+                            break;
+                        }
+                    }
+                }
+            }
             hourCounts[h] += c;
             hourBytes[h] += b;
             hourTimes[h] += t;
@@ -735,6 +788,34 @@ class CubeQueryEngine {
                 }
             }
         }
+        let ruleImpact;
+        if (filter.ruleGroups) {
+            const byGroupId = {};
+            for (const g of filter.ruleGroups) {
+                byGroupId[g.id] = {
+                    blockedRequests: 0,
+                    blockedBytes: 0,
+                    matchedScopeRequests: 0,
+                };
+            }
+            for (const cg of compiledRules) {
+                byGroupId[cg.id] = {
+                    blockedRequests: cg.blockedRequests,
+                    blockedBytes: cg.blockedBytes,
+                    matchedScopeRequests: cg.matchedScopeRequests,
+                };
+            }
+            ruleImpact = {
+                totalEvaluatedRequests: totalRequests,
+                totalEvaluatedBytes: totalBytes,
+                blockedRequests: simBlockedRequests,
+                blockedBytes: simBlockedBytes,
+                blockedPercent: totalRequests > 0 ? (simBlockedRequests / totalRequests) * 100 : 0,
+                allowedRequests: Math.max(0, totalRequests - simBlockedRequests),
+                allowedBytes: Math.max(0, totalBytes - simBlockedBytes),
+                byGroupId,
+            };
+        }
         const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         return {
             totalRequests,
@@ -752,10 +833,197 @@ class CubeQueryEngine {
             uaRows,
             refererRows,
             refererMetricsByKey,
+            ruleImpact,
             totalDistinctUris,
             totalDistinctUas,
             totalDistinctReferers,
         };
+    }
+    /**
+     * Evaluates a set of `RewriteRuleGroup` definitions against the active `FilterState`
+     * and returns the simulated traffic impact (`RuleImpactSummary`).
+     */
+    evaluateRuleGroupsImpact(filter, groups, tags = []) {
+        const res = this.executeQuery({
+            ...filter,
+            ruleGroups: [...groups],
+            refererTags: [...tags],
+        });
+        return (res.ruleImpact || {
+            totalEvaluatedRequests: res.totalRequests,
+            totalEvaluatedBytes: res.totalBytes,
+            blockedRequests: 0,
+            blockedBytes: 0,
+            blockedPercent: 0,
+            allowedRequests: res.totalRequests,
+            allowedBytes: res.totalBytes,
+            byGroupId: {},
+        });
+    }
+    compileRuleGroups(groups, allTags) {
+        const compiled = [];
+        const numUris = this.dicts.uris.length;
+        const numUas = this.dicts.userAgents.length;
+        const numReferers = this.dicts.referers.length;
+        const tagMap = new Map();
+        for (const t of allTags) {
+            tagMap.set(t.id, t);
+        }
+        for (const group of groups) {
+            if (!group.enabled)
+                continue;
+            const totalItems = group.services.length +
+                group.uris.length +
+                group.userAgents.length +
+                group.referers.length +
+                group.refererTags.length;
+            if (totalItems === 0)
+                continue;
+            const allowedServices = group.services.filter((s) => s.decision === 'allow');
+            const blockedServices = group.services.filter((s) => s.decision === 'block');
+            const allowedUris = group.uris.filter((u) => u.decision === 'allow');
+            const blockedUris = group.uris.filter((u) => u.decision === 'block');
+            const allowedUas = group.userAgents.filter((u) => u.decision === 'allow');
+            const blockedUas = group.userAgents.filter((u) => u.decision === 'block');
+            const allowedRefKeys = [];
+            const blockedRefKeys = [];
+            for (const r of group.referers) {
+                if (r.decision === 'allow')
+                    allowedRefKeys.push(r.key);
+                else
+                    blockedRefKeys.push(r.key);
+            }
+            for (const rt of group.refererTags) {
+                const tagObj = tagMap.get(rt.tagId) ||
+                    allTags.find((t) => t.name.toLowerCase() === rt.tagName.toLowerCase());
+                if (!tagObj)
+                    continue;
+                for (const item of tagObj.items) {
+                    if (rt.decision === 'allow')
+                        allowedRefKeys.push(item.key);
+                    else
+                        blockedRefKeys.push(item.key);
+                }
+            }
+            const hasUaOrRefConditions = allowedUas.length > 0 ||
+                blockedUas.length > 0 ||
+                allowedRefKeys.length > 0 ||
+                blockedRefKeys.length > 0;
+            const hasAllowedScope = allowedServices.length > 0 || allowedUris.length > 0;
+            const hasBlockedScope = blockedServices.length > 0 || blockedUris.length > 0;
+            const buildUriMask = (srvList, uriList) => {
+                const mask = new Uint8Array(numUris);
+                const srvSet = new Set(srvList.map((s) => s.serviceId));
+                const uriSet = new Set(uriList.map((u) => u.uriId));
+                for (let u = 0; u < numUris; u++) {
+                    if (uriSet.has(u) || srvSet.has(this.uriToServiceId[u])) {
+                        mask[u] = 1;
+                    }
+                }
+                return mask;
+            };
+            let unconditionalBlockUriMask = null;
+            if (hasBlockedScope && (!hasUaOrRefConditions || hasAllowedScope)) {
+                unconditionalBlockUriMask = buildUriMask(blockedServices, blockedUris);
+            }
+            let scopeUriMask = null;
+            if (hasAllowedScope) {
+                scopeUriMask = buildUriMask(allowedServices, allowedUris);
+            }
+            else if (hasBlockedScope && hasUaOrRefConditions) {
+                scopeUriMask = buildUriMask(blockedServices, blockedUris);
+            }
+            const buildUaMask = (uaList) => {
+                const mask = new Uint8Array(numUas);
+                const catSet = new Set();
+                const idSet = new Set();
+                const labelLowerSet = new Set();
+                for (const item of uaList) {
+                    if (item.kind === 'category' && item.category) {
+                        catSet.add(item.category);
+                    }
+                    else {
+                        if (typeof item.uaId === 'number') {
+                            idSet.add(item.uaId);
+                        }
+                        if (item.label) {
+                            labelLowerSet.add(item.label.trim().toLowerCase());
+                        }
+                    }
+                }
+                for (let a = 0; a < numUas; a++) {
+                    const entry = this.dicts.userAgents[a];
+                    if (idSet.has(a) ||
+                        catSet.has(entry.category) ||
+                        labelLowerSet.has(entry.display.toLowerCase()) ||
+                        labelLowerSet.has(entry.raw.toLowerCase())) {
+                        mask[a] = 1;
+                    }
+                }
+                return mask;
+            };
+            const explicitAllowUaOverrideMask = allowedUas.length > 0 ? buildUaMask(allowedUas) : null;
+            let blockedUaMask = null;
+            if (blockedUas.length > 0) {
+                blockedUaMask = buildUaMask(blockedUas);
+                // Explicit raw UA allow overrides a category block
+                const rawAllowedUas = allowedUas.filter((u) => u.kind === 'raw');
+                if (rawAllowedUas.length > 0) {
+                    const rawAllowMask = buildUaMask(rawAllowedUas);
+                    for (let a = 0; a < numUas; a++) {
+                        if (rawAllowMask[a] === 1) {
+                            blockedUaMask[a] = 0;
+                        }
+                    }
+                }
+            }
+            const allowedUaMask = allowedUas.length > 0 ? explicitAllowUaOverrideMask : null;
+            let allowedRefMask = null;
+            if (allowedRefKeys.length > 0) {
+                allowedRefMask = new Uint8Array(numReferers);
+                for (const k of allowedRefKeys) {
+                    const m = this.getRefererTargetMask(k);
+                    for (let r = 0; r < numReferers; r++) {
+                        if (m[r] === 1)
+                            allowedRefMask[r] = 1;
+                    }
+                }
+                if (group.allowEmptyReferer) {
+                    const directMask = this.getRefererTargetMask('(Direct / None)');
+                    for (let r = 0; r < numReferers; r++) {
+                        if (directMask[r] === 1)
+                            allowedRefMask[r] = 1;
+                    }
+                }
+            }
+            let blockedRefMask = null;
+            if (blockedRefKeys.length > 0) {
+                blockedRefMask = new Uint8Array(numReferers);
+                for (const k of blockedRefKeys) {
+                    const m = this.getRefererTargetMask(k);
+                    for (let r = 0; r < numReferers; r++) {
+                        if (m[r] === 1)
+                            blockedRefMask[r] = 1;
+                    }
+                }
+            }
+            compiled.push({
+                id: group.id,
+                exemptHealthChecks: Boolean(group.exemptHealthChecks),
+                unconditionalBlockUriMask,
+                explicitAllowUaOverrideMask,
+                scopeUriMask,
+                blockedUaMask,
+                allowedUaMask,
+                blockedRefMask,
+                allowedRefMask,
+                isPureAllowEndpointRule: hasAllowedScope && !hasUaOrRefConditions,
+                blockedRequests: 0,
+                blockedBytes: 0,
+                matchedScopeRequests: 0,
+            });
+        }
+        return compiled;
     }
 }
 exports.CubeQueryEngine = CubeQueryEngine;

@@ -25,6 +25,17 @@ import {
   serializeViewStateToHash,
   utcIsoToDateTimeLocalInput,
 } from '../client/urlState';
+import {
+  RULE_STORAGE_KEY,
+  RewriteRuleStore,
+  buildServiceUriRegex,
+  buildUriStemRegex,
+  expandRefererKeyToBasePattern,
+  expandRefererTagToBasePatterns,
+  generateIisRewriteXml,
+  generatePolicySummaryMarkdown,
+} from '../client/ruleBuilder';
+import { FacetTablesRenderer } from '../client/tables';
 import { RawLogReader } from '../rawLogReader';
 import { startServer, writeStaticClientBundle } from '../server';
 import { CUBE_MAGIC, DictionariesPayload, FilterState } from '../types';
@@ -469,7 +480,398 @@ function runCubeIntegrationTests(projectRoot: string): DictionariesPayload {
     `Expected hourly timeSeries label in America/Los_Angeles to start with "2026-08-31 17:00", got "${singleHourLa.timeSeries[0].label}"`
   );
 
+  // Scenario 7: IIS URL Rewrite Rule Builder Live Traffic Impact Simulation on CubeQueryEngine
+  const sampleServiceId = Number(resService.uriRows[0].key);
+  const sampleServiceEntry = dicts.services[sampleServiceId];
+  const singleServiceRes = engine.executeQuery({
+    ...baseFilter,
+    selectedServiceIds: [sampleServiceId],
+  });
+
+  // Rule 1: Unconditional block on sampleServiceEntry (with exemptHealthChecks=false to match exact service count)
+  const impactUnconditionalBlock = engine.evaluateRuleGroupsImpact(baseFilter, [
+    {
+      id: 'grp_block_srv',
+      name: 'Block Top Service',
+      enabled: true,
+      refererHeaderMode: 'both',
+      allowEmptyReferer: false,
+      exemptOptionsRequests: true,
+      exemptHealthChecks: false,
+      services: [
+        {
+          serviceId: sampleServiceEntry.id,
+          label: sampleServiceEntry.label,
+          folder: sampleServiceEntry.folder,
+          serviceName: sampleServiceEntry.serviceName,
+          serviceType: sampleServiceEntry.serviceType,
+          decision: 'block',
+        },
+      ],
+      uris: [],
+      userAgents: [],
+      referers: [],
+      refererTags: [],
+      createdAt: '2026-12-16T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+    },
+  ]);
+
+  assert.strictEqual(
+    impactUnconditionalBlock.blockedRequests,
+    singleServiceRes.totalRequests,
+    'Blocking a service unconditionally with exemptHealthChecks=false must block all requests to that service'
+  );
+  assert.strictEqual(
+    impactUnconditionalBlock.allowedRequests,
+    resService.totalRequests - singleServiceRes.totalRequests
+  );
+  assert.strictEqual(
+    impactUnconditionalBlock.byGroupId['grp_block_srv'].blockedRequests,
+    singleServiceRes.totalRequests
+  );
+
+  // Rule 2: Allow sampleServiceEntry only if Referer matches 'conservation.ca.gov', unless UA category is 'bot_script'
+  const impactAllowIfRefUnlessBot = engine.evaluateRuleGroupsImpact(baseFilter, [
+    {
+      id: 'grp_complex',
+      name: 'Protect Service Policy',
+      enabled: true,
+      refererHeaderMode: 'both',
+      allowEmptyReferer: false,
+      exemptOptionsRequests: true,
+      exemptHealthChecks: true,
+      services: [
+        {
+          serviceId: sampleServiceEntry.id,
+          label: sampleServiceEntry.label,
+          folder: sampleServiceEntry.folder,
+          serviceName: sampleServiceEntry.serviceName,
+          serviceType: sampleServiceEntry.serviceType,
+          decision: 'allow',
+        },
+      ],
+      uris: [],
+      userAgents: [
+        {
+          key: 'cat:bot_script',
+          kind: 'category',
+          category: 'bot_script',
+          label: 'Bots / Scripts',
+          decision: 'block',
+        },
+      ],
+      referers: [
+        {
+          key: 'conservation.ca.gov',
+          decision: 'allow',
+          headerMode: 'both',
+        },
+      ],
+      refererTags: [],
+      createdAt: '2026-12-16T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+    },
+  ]);
+
+  assert.ok(
+    impactAllowIfRefUnlessBot.blockedRequests > 0 &&
+      impactAllowIfRefUnlessBot.blockedRequests <= singleServiceRes.totalRequests,
+    'Scoped allowlist + bot block rule must block non-matching requests within the target service'
+  );
+
   return dicts;
+}
+
+/**
+ * Unit Tests for IIS URL Rewrite Rule Builder, Referer Tag Base-URL Expansion,
+ * Referer/Origin Header Modes, and Clutter-Free Table Rendering (`src/client/ruleBuilder.ts`, `src/client/tables.ts`)
+ */
+function runRuleBuilderTests(): void {
+  console.log('[Tests] Running IIS URL Rewrite Rule Builder & Table UI unit tests...');
+
+  // 1. Referer Key & Tag Base-URL Expansion
+  const domainExpanded = expandRefererKeyToBasePattern('conservation.ca.gov');
+  assert.strictEqual(domainExpanded.isDirectEmpty, false);
+  assert.strictEqual(domainExpanded.baseHost, 'conservation.ca.gov');
+  assert.strictEqual(domainExpanded.baseUrl, 'https://conservation.ca.gov');
+  assert.strictEqual(
+    domainExpanded.refererRegex,
+    '^https?://([a-z0-9-]+\\.)*conservation\\.ca\\.gov(:[0-9]+)?(/.*|$)'
+  );
+  assert.strictEqual(
+    domainExpanded.originRegex,
+    '^https?://([a-z0-9-]+\\.)*conservation\\.ca\\.gov(:[0-9]+)?$'
+  );
+
+  // Full URL with path and query string must normalize to base URL in policy
+  const fullUrlExpanded = expandRefererKeyToBasePattern(
+    'https://myhazards.caloes.ca.gov/viewer/index.html?layer=fire#map'
+  );
+  assert.strictEqual(fullUrlExpanded.baseHost, 'myhazards.caloes.ca.gov');
+  assert.strictEqual(fullUrlExpanded.baseUrl, 'https://myhazards.caloes.ca.gov');
+
+  // IP literal referer must not prepend subdomain wildcard
+  const ipExpanded = expandRefererKeyToBasePattern('http://32.185.201.223/portal/home');
+  assert.strictEqual(ipExpanded.isIpLiteral, true);
+  assert.strictEqual(ipExpanded.baseHost, '32.185.201.223');
+  assert.strictEqual(ipExpanded.baseUrl, 'http://32.185.201.223');
+  assert.strictEqual(ipExpanded.refererRegex, '^https?://32\\.185\\.201\\.223(:[0-9]+)?(/.*|$)');
+  assert.strictEqual(ipExpanded.originRegex, '^https?://32\\.185\\.201\\.223(:[0-9]+)?$');
+
+  // Referer Tag expansion deduplicates child subdomains covered by a parent domain in the same tag
+  const agencyTagPatterns = expandRefererTagToBasePatterns({
+    id: 'tag_ca_agencies',
+    name: 'CA Agencies',
+    items: [
+      { key: 'conservation.ca.gov', depthAtTagging: 3, addedAt: '2026-12-16T00:00:00Z' },
+      {
+        key: 'https://maps.conservation.ca.gov/app/index.html',
+        depthAtTagging: -1,
+        addedAt: '2026-12-16T00:00:00Z',
+      },
+      {
+        key: 'https://myhazards.caloes.ca.gov/viewer',
+        depthAtTagging: -1,
+        addedAt: '2026-12-16T00:00:00Z',
+      },
+    ],
+  });
+  assert.strictEqual(
+    agencyTagPatterns.length,
+    2,
+    'maps.conservation.ca.gov should be deduplicated under parent conservation.ca.gov'
+  );
+  assert.deepStrictEqual(
+    agencyTagPatterns.map((p) => p.baseUrl),
+    ['https://conservation.ca.gov', 'https://myhazards.caloes.ca.gov']
+  );
+
+  // 2. ArcGIS Service & URI Stem Regex Generation (covering both rest/services and arcgisoutput)
+  const fireServiceRegex = buildServiceUriRegex({
+    folder: 'Environment',
+    serviceName: 'Fire_Severity_Zones',
+    serviceType: 'MapServer',
+    label: 'Environment/Fire_Severity_Zones (MapServer)',
+  });
+  const compiledFireRe = new RegExp(fireServiceRegex, 'i');
+  assert.ok(
+    compiledFireRe.test('arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query'),
+    'Service regex must match REST service endpoint without leading slash'
+  );
+  assert.ok(
+    compiledFireRe.test('/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/export'),
+    'Service regex must match REST service endpoint with leading slash'
+  );
+  assert.ok(
+    compiledFireRe.test(
+      'arcgis/rest/directories/arcgisoutput/Environment/Fire_Severity_Zones_MapServer/_ags_map123.png'
+    ),
+    'Service regex must also match dynamic arcgisoutput image directory'
+  );
+  assert.strictEqual(
+    compiledFireRe.test('arcgis/rest/services/Environment/Other_Service/MapServer/0/query'),
+    false
+  );
+
+  const wildcardUriRe = new RegExp(
+    buildUriStemRegex(
+      '/arcgis/rest/directories/arcgisoutput/Environment/Fire_Severity_Zones_MapServer/_ags_map*.png'
+    ),
+    'i'
+  );
+  assert.ok(
+    wildcardUriRe.test(
+      'arcgis/rest/directories/arcgisoutput/Environment/Fire_Severity_Zones_MapServer/_ags_map8d200b.png'
+    )
+  );
+
+  // 3. RewriteRuleStore persistence & "Allow Service X if Referer Tag Y, unless UA Z" XML synthesis
+  const memMap = new Map<string, string>();
+  const store = new RewriteRuleStore({
+    getItem: (k) => memMap.get(k) ?? null,
+    setItem: (k, v) => memMap.set(k, v),
+  });
+
+  const grp1 = store.getActiveGroup();
+  store.updateGroup(grp1.id, {
+    name: 'Protect Fire Severity Service',
+    refererHeaderMode: 'both',
+    exemptOptionsRequests: true,
+    exemptHealthChecks: true,
+    allowEmptyReferer: false,
+  });
+
+  store.toggleServiceDecision(
+    {
+      serviceId: 5,
+      label: 'Environment/Fire_Severity_Zones (MapServer)',
+      folder: 'Environment',
+      serviceName: 'Fire_Severity_Zones',
+      serviceType: 'MapServer',
+    },
+    'allow'
+  );
+  store.toggleRefererTagDecision(
+    { id: 'tag_ca_agencies', name: 'CA Agencies' },
+    'allow',
+    'both'
+  );
+  store.toggleUserAgentDecision(
+    {
+      key: 'ua:42',
+      kind: 'raw',
+      uaId: 42,
+      label: 'Trove/1.0',
+      family: 'Trove',
+    },
+    'block'
+  );
+
+  assert.ok(memMap.has(RULE_STORAGE_KEY), 'RewriteRuleStore must persist to storage');
+
+  const sampleTags = [
+    {
+      id: 'tag_ca_agencies',
+      name: 'CA Agencies',
+      color: '#38bdf8',
+      createdAt: '2026-12-16T00:00:00Z',
+      items: [
+        { key: 'conservation.ca.gov', depthAtTagging: 3, addedAt: '2026-12-16T00:00:00Z' },
+        {
+          key: 'https://myhazards.caloes.ca.gov/viewer/index.html',
+          depthAtTagging: -1,
+          addedAt: '2026-12-16T00:00:00Z',
+        },
+      ],
+    },
+  ];
+
+  const xmlBoth = generateIisRewriteXml(store.getGroups(), sampleTags);
+  assert.ok(xmlBoth.includes('<system.webServer>'));
+  assert.ok(
+    xmlBoth.includes(
+      'Tag "CA Agencies" (ALLOW, mode=both) expanded to base URLs: https://conservation.ca.gov, https://myhazards.caloes.ca.gov'
+    ),
+    'XML comment must document the Referer Tag expanded base URLs'
+  );
+  assert.ok(
+    xmlBoth.includes('name="Protect Fire Severity Service - Block Deny List"'),
+    'XML must include explicit Block Deny List rule for Unless UA condition'
+  );
+  assert.ok(
+    xmlBoth.includes('<add input="{HTTP_USER_AGENT}" pattern="Trove/1\\.0" ignoreCase="true" />')
+  );
+  assert.ok(
+    xmlBoth.includes(
+      'name="Protect Fire Severity Service - Enforce Referer and Origin Allowlist"'
+    ),
+    'XML must include Enforce Referer and Origin Allowlist rule'
+  );
+  // De Morgan's Law for 'both': MatchAll with negate="true" on BOTH {HTTP_REFERER} and {HTTP_ORIGIN}
+  assert.ok(
+    xmlBoth.includes(
+      '<add input="{HTTP_REFERER}" pattern="^https?://([a-z0-9-]+\\.)*(conservation\\.ca\\.gov|myhazards\\.caloes\\.ca\\.gov)(:[0-9]+)?(/.*|$)" negate="true" ignoreCase="true" />'
+    ),
+    'Allowlist in "both" mode must emit negated HTTP_REFERER base-URL pattern'
+  );
+  assert.ok(
+    xmlBoth.includes(
+      '<add input="{HTTP_ORIGIN}" pattern="^https?://([a-z0-9-]+\\.)*(conservation\\.ca\\.gov|myhazards\\.caloes\\.ca\\.gov)(:[0-9]+)?$" negate="true" ignoreCase="true" />'
+    ),
+    'Allowlist in "both" mode must emit negated HTTP_ORIGIN base-URL pattern'
+  );
+
+  // Verify 'referer' only mode emits {HTTP_REFERER} and NOT {HTTP_ORIGIN}
+  store.setRefererTagHeaderModeForItem('tag_ca_agencies', 'referer');
+  const xmlRefererOnly = generateIisRewriteXml(store.getGroups(), sampleTags);
+  assert.ok(xmlRefererOnly.includes('input="{HTTP_REFERER}"'));
+  assert.strictEqual(xmlRefererOnly.includes('input="{HTTP_ORIGIN}"'), false);
+
+  // Verify 'origin' only mode emits {HTTP_ORIGIN} and NOT {HTTP_REFERER}
+  store.setRefererTagHeaderModeForItem('tag_ca_agencies', 'origin');
+  const xmlOriginOnly = generateIisRewriteXml(store.getGroups(), sampleTags);
+  assert.ok(xmlOriginOnly.includes('input="{HTTP_ORIGIN}"'));
+  assert.strictEqual(xmlOriginOnly.includes('input="{HTTP_REFERER}"'), false);
+
+  // Verify Markdown policy summary includes expanded base URLs and XML block
+  store.setRefererTagHeaderModeForItem('tag_ca_agencies', 'both');
+  const summaryMd = generatePolicySummaryMarkdown(store.getGroups(), sampleTags);
+  assert.ok(summaryMd.includes('# IIS URL Rewrite Traffic Policy Summary'));
+  assert.ok(summaryMd.includes('`https://conservation.ca.gov`'));
+  assert.ok(summaryMd.includes('`https://myhazards.caloes.ca.gov`'));
+
+  // 4. Verify UI Decluttering in FacetTablesRenderer.renderRefererTable:
+  //    When ruleBuilderMode is true, .referer-quick-tag-row is suppressed even when a row is selected,
+  //    while .ref-tag-badge and .rule-action-btn are rendered!
+  const mockElement = () =>
+    ({
+      innerHTML: '',
+      querySelectorAll: () => [],
+    }) as unknown as HTMLElement;
+
+  const refBody = mockElement();
+  const tables = new FacetTablesRenderer({
+    uriTableBody: mockElement(),
+    uaTableBody: mockElement(),
+    refererTableBody: refBody,
+    callbacks: {
+      onToggleServiceId: () => {},
+      onToggleUriId: () => {},
+      onToggleUaCategory: () => {},
+      onToggleUaId: () => {},
+      onToggleRefererKey: () => {},
+    },
+  });
+
+  const selectedRefRows = [
+    {
+      key: 'conservation.ca.gov',
+      label: 'conservation.ca.gov',
+      count: 1500,
+      percent: 50,
+      bytes: 102400,
+      totalTimeMs: 18000,
+      avgTimeMs: 12,
+      isSelected: true,
+    },
+  ];
+
+  // Normal mode (ruleBuilderMode = false): selected referer row renders .referer-quick-tag-row
+  tables.renderRefererTable(selectedRefRows, sampleTags, {
+    ruleBuilderMode: false,
+    activeRuleGroup: store.getActiveGroup(),
+  });
+  assert.ok(
+    refBody.innerHTML.includes('referer-quick-tag-row'),
+    'Normal mode must render inline quick-tagging bar beneath selected referer row'
+  );
+  assert.strictEqual(
+    refBody.innerHTML.includes('rule-action-btn'),
+    false,
+    'Normal mode must not render [Allow]/[Block] rule buttons'
+  );
+
+  // Rule Builder Mode (ruleBuilderMode = true): .referer-quick-tag-row is hidden to prevent UI clutter,
+  // while .rule-action-btn and .ref-tag-badge remain visible!
+  tables.renderRefererTable(selectedRefRows, sampleTags, {
+    ruleBuilderMode: true,
+    activeRuleGroup: store.getActiveGroup(),
+  });
+  assert.strictEqual(
+    refBody.innerHTML.includes('referer-quick-tag-row'),
+    false,
+    'Rule Builder Mode must hide inline .referer-quick-tag-row to prevent UI clutter'
+  );
+  assert.ok(
+    refBody.innerHTML.includes('rule-action-btn allow-btn') &&
+      refBody.innerHTML.includes('rule-action-btn block-btn'),
+    'Rule Builder Mode must render [✓ Allow] and [✕ Block] action buttons on Referer rows'
+  );
+  assert.ok(
+    refBody.innerHTML.includes('ref-tag-badge'),
+    'Rule Builder Mode must preserve Referer Tag badges on rows'
+  );
 }
 
 /**
@@ -714,6 +1116,7 @@ async function runServerEndToEndTests(projectRoot: string, dicts: DictionariesPa
   assert.ok(staticBundleContent.includes('__INLINE_WORKER_SOURCE__'), 'bundle.js must embed inline worker source for file:// mode');
   assert.ok(staticBundleContent.includes('__modules["tags"]'), 'bundle.js must include the RefererTagStore tags module');
   assert.ok(staticBundleContent.includes('__modules["urlState"]'), 'bundle.js must include the urlState module for timezone & URL anchor sharing');
+  assert.ok(staticBundleContent.includes('__modules["ruleBuilder"]'), 'bundle.js must include the ruleBuilder module for IIS URL Rewrite rule generation');
 
   // Start HTTP server on an ephemeral port
   const srv = await startServer(0);
@@ -729,6 +1132,7 @@ async function runServerEndToEndTests(projectRoot: string, dicts: DictionariesPa
     assert.ok(html.includes('ArcGIS Enterprise IIS Traffic Explorer'));
     assert.ok(html.includes('data-tz-mode="utc"') && html.includes('data-tz-mode="local"') && html.includes('data-tz-mode="custom"'));
     assert.ok(html.includes('btn-share-view'));
+    assert.ok(html.includes('btn-toggle-rule-mode') && html.includes('rule-builder-tray'));
 
     // 2. Verify CSS stylesheet
     const resCss = await fetch(`${baseUrl}/styles.css`);
@@ -774,6 +1178,7 @@ async function main(): Promise<void> {
   runUaClassifierTests();
   runRefererParserTests();
   runRefererTagTests();
+  runRuleBuilderTests();
   runTimezoneAndUrlHashTests();
   const dicts = runCubeIntegrationTests(projectRoot);
   await runServerEndToEndTests(projectRoot, dicts);

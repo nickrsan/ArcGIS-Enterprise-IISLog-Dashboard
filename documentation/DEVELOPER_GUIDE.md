@@ -77,6 +77,20 @@ The system uses a **Hybrid Client Binary Cube + On-Demand Raw Log API** architec
   - Encodes the active view state into `window.location.hash` (`#start=...&end=...&tzMode=...&tz=...&health=1&uriMode=...&uaMode=...&refDepth=...&services=...&uris=...&uaCats=...&uas=...&statuses=...&refs=...&tags=...&tagKeys=...&uriQ=...&uaQ=...&refQ=...&rawQ=...&metric=...&tab=...`).
   - Including `tagKeys` alongside `tags` ensures that a shared link filtered by a Referer Tag opens to the exact same filtered view even if the recipient does not have the sender's `localStorage` tag definitions.
 
+### IIS URL Rewrite Rule Builder & Traffic Impact Simulator (`src/client/ruleBuilder.ts`, `src/client/worker.ts`)
+- **Rule Group Persistence (`RewriteRuleStore`)**:
+  - Persists named `RewriteRuleGroup[]` policies and `activeGroupId` in `window.localStorage` under `RULE_STORAGE_KEY = 'iis_log_viewer_rewrite_rules_v1'` (or an injected `TagStorageAdapter` for Node tests).
+- **Referer & Referer Tag Base-URL Expansion (`expandRefererKeyToBasePattern` & `expandRefererTagToBasePatterns`)**:
+  - Normalizes any referer domain, host, IP literal, or full URL into a canonical `baseUrl` (`https://conservation.ca.gov`) and IIS regexes for `{HTTP_REFERER}` (`^https?://([a-z0-9-]+\.)*conservation\.ca\.gov(:[0-9]+)?(/.*|$)`) and `{HTTP_ORIGIN}` (`^https?://([a-z0-9-]+\.)*conservation\.ca\.gov(:[0-9]+)?$`).
+  - Deduplicates child subdomains when a parent domain is already present in the same Referer Tag.
+- **ArcGIS Service & URI Stem Regex Builders (`buildServiceUriRegex` & `buildUriStemRegex`)**:
+  - Generates IIS `<match url="...">` patterns covering both `/arcgis/(rest/)?services/<Folder>/<Service>/<Type>` and `/arcgis/rest/directories/arcgisoutput/<Folder>/<Service>_<Type>`, and converts `*` wildcards in normalized URI stems to `[^/]*`.
+- **IIS URL Rewrite XML Synthesizer (`generateIisRewriteXml`)**:
+  - Synthesizes ordered `<rule>` elements returning `403 Forbidden` (`<action type="CustomResponse" statusCode="403" ... />`) or explicit `<action type="None" />` allow rules.
+  - Supports `RefererHeaderMode`: `'referer'`, `'origin'`, or `'both'`. When enforcing an allowlist with `'both'`, uses De Morgan's Law (`logicalGrouping="MatchAll"` with `negate="true"` on both `{HTTP_REFERER}` and `{HTTP_ORIGIN}`) so requests matching *either* header are allowed through without requiring nested condition groups.
+- **Worker Traffic Impact Simulation (`CubeQueryEngine.evaluateRuleGroupsImpact` & `compileRuleGroups`)**:
+  - Precomputes `Uint8Array` bitmasks for each enabled `RewriteRuleGroup` over `dictionaries.uris`, `dictionaries.userAgents`, and `dictionaries.referers` and evaluates them during the hourly tuple scan to return `RuleImpactSummary` (`blockedRequests`, `blockedBytes`, `blockedPercent`, `allowedRequests`, `allowedBytes`, and `byGroupId`).
+
 ---
 
 ## HTTP API Endpoints (`src/server.ts`)

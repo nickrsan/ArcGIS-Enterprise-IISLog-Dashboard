@@ -200,7 +200,7 @@ function serveStaticFile(
 }
 
 export function buildClientBundle(distClientDir: string): string {
-  const modules = ['urlState', 'tags', 'charts', 'tables', 'app'];
+  const modules = ['urlState', 'tags', 'ruleBuilder', 'charts', 'tables', 'app'];
   const workerPath = path.join(distClientDir, 'worker.js');
   const rawWorker = fs.existsSync(workerPath) ? fs.readFileSync(workerPath, 'utf8') : '';
   const wrappedWorker = `var exports = {};\n${rawWorker}`;

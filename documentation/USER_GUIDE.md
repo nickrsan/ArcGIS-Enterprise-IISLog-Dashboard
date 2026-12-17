@@ -80,7 +80,32 @@ The **ArcGIS Enterprise IIS Log Traffic Explorer** allows you to interactively t
   - Click any tag pill in the **Filter by Tag** bar at the top of the Referers card to filter the entire dashboard (charts, Services, User-Agents, Referers, and Raw Logs) to all referers in that tag.
   - Click **🏷 Tags & Export** in the Referers card header to open the **Referer Tags Manager & CSV Export** modal, where you can create/rename/recolor/delete tags, inspect active-filter traffic metrics (`Requests`, `Share %`, `Total Bytes`, `Avg Latency`), and click **⬇ Export View CSV** or **⬇ Export All Tags CSV** to download an RFC-4180 `.csv` report.
 
-### 4. Raw W3C Logs Inspector Tab
+### 4. IIS URL Rewrite Rule Builder Mode (`🛡️ Rule Builder`)
+- **Entering Rule Builder Mode**:
+  - Click **🛡️ Rule Builder** in the top filter bar.
+  - Every row in **URIs & ArcGIS Services**, **User-Agents** (both category rows and raw strings), and **Referers** displays one-click **`✓ Allow`** and **`✕ Block`** action buttons.
+  - While Rule Builder Mode is active, the inline Referer quick-tagging bar (`🏷 Apply Tag`) and `🏷 Tags & Export` button are automatically hidden so the Referers table stays uncluttered, while the **Filter by Tag** strip and row tag badges remain visible so you can still slice traffic by tag.
+- **Docked Rule Builder Tray**:
+  - Appears at the bottom of the screen while in Rule Builder Mode.
+  - Switch between or create named **Rule Groups** (`Active Rule` dropdown + **+ New Rule**).
+  - Choose the default **Referer Match** mode (`Referer or Origin (Both)`, `Referer Only ({HTTP_REFERER})`, or `Origin Only ({HTTP_ORIGIN})`).
+  - Quickly add any saved **Referer Tag** to the active Rule Group via **`✓ Allow Tag`** or **`✕ Block Tag`**.
+  - View the live simulated traffic impact (`Would Block (403): X reqs (Y% • Z MB)`) evaluated across the active filter time window.
+- **Multi-Rule Policy Manager & IIS `web.config` XML Export Modal (`⚙ Generate IIS Rules / XML`)**:
+  - Click **⚙ Generate IIS Rules / XML** in the tray to open the full Rule Builder Modal.
+  - **Intuitive `"Allow X if Y unless Z"` Synthesis**:
+    - Mark one or more ArcGIS Services or URIs as **`Allow`** (target scope), mark allowed Referers or Referer Tags as **`Allow`**, and mark abusive User-Agents (e.g., `Trove/1.0` or `Bots / Scripts`) as **`Block`**.
+    - The generator automatically synthesizes ordered IIS `<rule>` blocks returning `403 Forbidden`: first blocking any request matching the `Block` ("unless") User-Agents or Referers, and then blocking requests to the target Service/URI where the Referer/Origin is not in the `Allow` list.
+    - Selecting an ArcGIS Service automatically covers both `/arcgis/rest/services/<Folder>/<Service>/<Type>` and `/arcgis/rest/directories/arcgisoutput/<Folder>/<Service>_<Type>`.
+  - **Referer vs. Origin Matching**:
+    - Choose whether allowed/blocked domains match **`Referer Only` (`{HTTP_REFERER}`)**, **`Origin Only` (`{HTTP_ORIGIN}`)**, or **`Referer or Origin (Both)`** (recommended for modern CORS web map requests).
+  - **Referer Tag Base-URL Expansion**:
+    - When a Referer Tag is added to a rule group, all tagged domains and URLs in that tag are automatically normalized and deduplicated into clean canonical base URLs (`https://conservation.ca.gov`, `https://myhazards.caloes.ca.gov`) in the generated IIS XML conditions and comments.
+  - **Safety Exemptions & Export**:
+    - Toggle **Exempt CORS OPTIONS**, **Exempt Health Checks**, and **Allow Empty Referer (-)** per rule group.
+    - Click **📋 Copy XML**, **⬇ Download web.config**, **⬇ Policy Summary (.md)**, or **⬇ Export JSON** / **⬆ Import JSON**.
+
+### 5. Raw W3C Logs Inspector Tab
 - Click **Raw W3C Logs Inspector** in the top-right header to inspect the underlying raw log lines from `logs/u_ex*.log` that match your active filters.
 - Displays full W3C fields including `date`, `time`, `sc-status`, `cs-method`, raw `cs-uri-stem`, full `cs-uri-query` parameters (e.g., `geometry=...`, `bbox=...`), `cs(Referer)`, `cs(User-Agent)`, `c-ip`, `sc-bytes`, and `time-taken` (ms).
 - Use the **Substring search** box to filter raw lines by query parameter, IP address, or layer name, and use **Prev 100 / Next 100** to paginate.
