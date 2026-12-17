@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ArcGIS Enterprise IIS Log Traffic Viewer</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="top-header">
+    <div class="brand-group">
+      <div class="brand-icon">GIS</div>
+      <div>
+        <h1 class="app-title">ArcGIS Enterprise IIS Traffic Explorer</h1>
+        <p class="app-subtitle" id="status-indicator">Initializing Web Worker cube engine...</p>
+      </div>
+    </div>
+
+    <div class="main-tabs">
+      <button type="button" class="tab-btn active" data-main-tab="facets">
+        Interactive Facets &amp; Rollups
+      </button>
+      <button type="button" class="tab-btn" data-main-tab="raw">
+        Raw W3C Logs Inspector
+      </button>
+    </div>
+  </header>
+
+  <!-- Global Filter Bar -->
+  <section class="filter-bar">
+    <div class="filter-controls-row">
+      <div class="filter-group">
+        <label class="filter-label">Time Window (<span id="time-window-tz-label">UTC</span>)</label>
+        <div class="date-inputs">
+          <input type="datetime-local" id="filter-start-dt" class="dt-input" />
+          <span class="dt-sep">to</span>
+          <input type="datetime-local" id="filter-end-dt" class="dt-input" />
+        </div>
+      </div>
+
+      <div class="filter-group">
+        <label class="filter-label">Display Timezone</label>
+        <div class="tz-controls-wrap">
+          <div class="btn-group" title="Toggle display timezone between UTC, your browser's local timezone, or a custom IANA timezone">
+            <button type="button" class="pill-btn active" data-tz-mode="utc">UTC</button>
+            <button type="button" class="pill-btn" data-tz-mode="local" id="btn-tz-local">Browser</button>
+            <button type="button" class="pill-btn" data-tz-mode="custom">Custom</button>
+          </div>
+          <select id="select-custom-tz" class="tz-select hidden" title="Select custom IANA timezone"></select>
+        </div>
+      </div>
+
+      <div class="filter-group">
+        <label class="filter-label">Quick Presets</label>
+        <div class="btn-group">
+          <button type="button" class="pill-btn" data-range-preset="all">All 105d</button>
+          <button type="button" class="pill-btn" data-range-preset="30d">Last 30d</button>
+          <button type="button" class="pill-btn" data-range-preset="7d">Last 7d</button>
+          <button type="button" class="pill-btn" data-range-preset="sep">Sep</button>
+          <button type="button" class="pill-btn" data-range-preset="oct">Oct</button>
+          <button type="button" class="pill-btn" data-range-preset="nov">Nov</button>
+          <button type="button" class="pill-btn" data-range-preset="dec">Dec</button>
+        </div>
+      </div>
+
+      <div class="filter-group">
+        <label class="filter-label">HTTP Status</label>
+        <div class="btn-group">
+          <button type="button" class="pill-btn active" data-status-class="all">All</button>
+          <button type="button" class="pill-btn" data-status-class="2">2xx</button>
+          <button type="button" class="pill-btn" data-status-class="3">3xx</button>
+          <button type="button" class="pill-btn" data-status-class="4">4xx</button>
+          <button type="button" class="pill-btn" data-status-class="5">5xx</button>
+        </div>
+      </div>
+
+      <div class="filter-group">
+        <label class="filter-label">Health Probes</label>
+        <label class="checkbox-toggle" title="Exclude ELB-HealthChecker, UptimeRobot, and /arcgis/rest/info/healthCheck probes">
+          <input type="checkbox" id="toggle-exclude-health" />
+          <span>Exclude Health Checks</span>
+        </label>
+      </div>
+
+      <div class="filter-actions">
+        <button type="button" id="btn-share-view" class="share-btn" title="Copy a shareable link with the current filters, time range, and timezone">🔗 Share Link</button>
+        <button type="button" id="btn-reset-filters" class="reset-btn">Reset All Filters</button>
+      </div>
+    </div>
+
+    <div class="active-chips-row" id="active-filter-chips"></div>
+  </section>
+
+  <!-- KPI Summary Strip -->
+  <section class="kpi-strip">
+    <div class="kpi-card">
+      <span class="kpi-title">Matching Requests</span>
+      <span class="kpi-value" id="kpi-requests">—</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-title">Total Bandwidth (sc-bytes)</span>
+      <span class="kpi-value" id="kpi-bytes">—</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-title">Avg Response Time</span>
+      <span class="kpi-value" id="kpi-latency">—</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-title">Active Services / URIs</span>
+      <span class="kpi-value" id="kpi-services">—</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-title">Active Referer Groups</span>
+      <span class="kpi-value" id="kpi-referers">—</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-title">Cube Scan Time</span>
+      <span class="kpi-value accent-val" id="kpi-query-time">—</span>
+    </div>
+  </section>
+
+  <!-- Visualizations Panel -->
+  <section class="charts-grid">
+    <div class="chart-card chart-card-wide">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Traffic Over Time</h3>
+          <span class="card-subtitle">Drag horizontally on the chart to zoom into a specific time window</span>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="pill-btn active" data-ts-metric="count">Requests</button>
+          <button type="button" class="pill-btn" data-ts-metric="bytes">Bandwidth</button>
+          <button type="button" class="pill-btn" data-ts-metric="avgTimeMs">Avg Latency</button>
+        </div>
+      </div>
+      <div id="chart-timeseries" class="chart-body"></div>
+    </div>
+
+    <div class="chart-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Hour-of-Day Distribution (<span id="chart-hod-tz-label">UTC</span>)</h3>
+          <span class="card-subtitle">00:00 – 23:00 request volume</span>
+        </div>
+      </div>
+      <div id="chart-hod" class="chart-body"></div>
+    </div>
+
+    <div class="chart-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Day-of-Week &amp; HTTP Status</h3>
+          <span class="card-subtitle">Click a status bar to filter</span>
+        </div>
+      </div>
+      <div class="split-hist-body">
+        <div id="chart-dow" class="sub-hist"></div>
+        <div id="chart-status" class="sub-hist"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Tab 1: Three Interactive Facet Tables -->
+  <main id="panel-facets" class="facets-grid">
+    <!-- Facet 1: ArcGIS Services / URIs -->
+    <div class="facet-card">
+      <div class="facet-header">
+        <div class="facet-title-row">
+          <h3 class="card-title">URIs &amp; ArcGIS Services</h3>
+          <span class="count-badge" id="count-uri-badge">0</span>
+        </div>
+        <div class="facet-controls-row">
+          <div class="btn-group" title="Combine all requests (query, export, info, sublayers, arcgisoutput) by ArcGIS Service or view individual normalized URI stems">
+            <button type="button" class="pill-btn active" data-uri-mode="service">Combine by Service</button>
+            <button type="button" class="pill-btn" data-uri-mode="raw">Raw URI Stems</button>
+          </div>
+          <input type="search" id="search-uri" class="facet-search" placeholder="Filter services or URI stems..." />
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="facet-table">
+          <thead>
+            <tr>
+              <th>ArcGIS Service / Normalized URI Stem</th>
+              <th class="col-num">Requests</th>
+              <th class="col-pct">%</th>
+              <th class="col-bytes">Bytes</th>
+            </tr>
+          </thead>
+          <tbody id="uri-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Facet 2: User-Agents -->
+    <div class="facet-card">
+      <div class="facet-header">
+        <div class="facet-title-row">
+          <h3 class="card-title">User-Agents</h3>
+          <span class="count-badge" id="count-ua-badge">0</span>
+        </div>
+        <div class="facet-controls-row">
+          <div class="btn-group" title="Combine User-Agents into Typical Browser, GIS Client, Bots/Scripts, and Monitoring, or view flat uncombined strings">
+            <button type="button" class="pill-btn active" data-ua-mode="category">Combined Groups</button>
+            <button type="button" class="pill-btn" data-ua-mode="raw">Uncombined Raw UAs</button>
+          </div>
+          <input type="search" id="search-ua" class="facet-search" placeholder="Filter user agents or families..." />
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="facet-table">
+          <thead>
+            <tr>
+              <th>User-Agent Group / String</th>
+              <th class="col-num">Requests</th>
+              <th class="col-pct">%</th>
+              <th class="col-bytes">Bytes</th>
+            </tr>
+          </thead>
+          <tbody id="ua-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Facet 3: Referers with Dynamic Subdomain Depth -->
+    <div class="facet-card">
+      <div class="facet-header">
+        <div class="facet-title-row">
+          <h3 class="card-title">Referers (Subdomain Rollup)</h3>
+          <div class="facet-title-actions">
+            <button type="button" id="btn-open-tags-modal" class="tags-header-btn" title="Create tags, view tagged referers, and export CSVs">
+              🏷 Tags &amp; Export <span id="tags-count-pill" class="tags-count-pill">0</span>
+            </button>
+            <span class="count-badge" id="count-ref-badge">0</span>
+          </div>
+        </div>
+        <div class="facet-controls-row">
+          <div class="btn-group" title="Select subdomain rollup depth: e.g. Depth 2 = ca.gov, Depth 3 = conservation.ca.gov, Depth 4 = maps.conservation.ca.gov">
+            <button type="button" class="pill-btn" data-ref-depth="2" title="Base Domain (e.g. ca.gov, arcgis.com)">Depth 2</button>
+            <button type="button" class="pill-btn active" data-ref-depth="3" title="1st Subdomain (e.g. conservation.ca.gov, waterboards.ca.gov)">Depth 3</button>
+            <button type="button" class="pill-btn" data-ref-depth="4" title="2nd Subdomain (e.g. maps.conservation.ca.gov, myhazards.caloes.ca.gov)">Depth 4</button>
+            <button type="button" class="pill-btn" data-ref-depth="0" title="Full Hostname">Full Host</button>
+            <button type="button" class="pill-btn" data-ref-depth="-1" title="Full Referer URL with path and query">Full URL</button>
+          </div>
+          <input type="search" id="search-referer" class="facet-search" placeholder="Filter referer domains or URLs..." />
+        </div>
+        <div id="referer-tag-filter-bar" class="referer-tag-filter-bar hidden"></div>
+      </div>
+      <div class="table-scroll">
+        <table class="facet-table">
+          <thead>
+            <tr>
+              <th>Rolled-Up Referer Domain / URL</th>
+              <th class="col-num">Requests</th>
+              <th class="col-pct">%</th>
+              <th class="col-bytes">Bytes</th>
+            </tr>
+          </thead>
+          <tbody id="referer-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- Main Tab 2: Raw Logs Table -->
+  <section id="panel-raw" class="raw-logs-section" style="display: none;">
+    <div class="raw-toolbar">
+      <div class="raw-toolbar-left">
+        <h3 class="card-title">On-Demand Raw W3C Log Inspector</h3>
+        <span id="raw-logs-meta" class="card-subtitle">Ready to stream matching lines from daily log files</span>
+      </div>
+      <div class="raw-toolbar-right">
+        <input type="search" id="input-raw-search" class="facet-search raw-search-input" placeholder="Substring search in raw log line (e.g. bbox, IP, layer)... Press Enter" />
+        <button type="button" id="btn-raw-refresh" class="pill-btn active">Search / Refresh</button>
+        <button type="button" id="btn-raw-prev" class="pill-btn" disabled>&larr; Prev 100</button>
+        <button type="button" id="btn-raw-next" class="pill-btn" disabled>Next 100 &rarr;</button>
+      </div>
+    </div>
+
+    <div class="raw-table-wrap">
+      <table class="facet-table raw-table">
+        <thead>
+          <tr>
+            <th>Timestamp (<span id="raw-log-tz-label">UTC</span>)</th>
+            <th>Status</th>
+            <th>Method</th>
+            <th>URI Stem &amp; Query Parameters</th>
+            <th>Referer</th>
+            <th>User-Agent</th>
+            <th>Client IP</th>
+            <th class="col-num">Bytes</th>
+            <th class="col-num">Latency</th>
+          </tr>
+        </thead>
+        <tbody id="raw-logs-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Referer Tags Manager & CSV Export Modal -->
+  <div id="tags-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tags-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="tags-modal-title" class="modal-title">🏷 Referer Tags Manager &amp; CSV Export</h3>
+          <p class="modal-subtitle">
+            Tags are saved in your browser (<code>localStorage</code>). Click any referer row in the Referers table to quickly apply tags inline, or manage and export tagged referers below.
+          </p>
+        </div>
+        <button type="button" id="btn-close-tags-modal" class="modal-close-btn" title="Close modal">&times;</button>
+      </div>
+
+      <!-- Create New Tag Bar -->
+      <div class="modal-create-bar">
+        <span class="filter-label">Create Tag:</span>
+        <input type="text" id="input-new-tag-name" class="facet-search modal-tag-input" placeholder="Tag name (e.g. Internal Agency, Public Portal, Partner)..." maxlength="36" />
+        <div id="new-tag-color-swatches" class="color-swatch-group" title="Choose tag badge color"></div>
+        <button type="button" id="btn-create-tag" class="pill-btn active">+ Create Tag</button>
+      </div>
+
+      <!-- Tag Tabs & Export Toolbar -->
+      <div class="modal-tabs-toolbar">
+        <div id="modal-tag-tabs" class="modal-tag-tabs"></div>
+        <div class="modal-export-actions">
+          <label class="checkbox-label" title="Include child subdomains and URLs observed in the active filter that match a tagged parent domain">
+            <input type="checkbox" id="toggle-modal-include-subdomains" checked />
+            <span>Include Child Subdomains</span>
+          </label>
+          <button type="button" id="btn-export-current-tag-csv" class="pill-btn active" title="Download CSV for the currently selected tag view">⬇ Export View CSV</button>
+          <button type="button" id="btn-export-all-tags-csv" class="pill-btn" title="Download CSV containing all tags and their referers">⬇ Export All Tags CSV</button>
+        </div>
+      </div>
+
+      <!-- Selected Tag Settings & Quick Add Domain Bar (visible when a specific tag tab is active) -->
+      <div id="modal-selected-tag-bar" class="modal-selected-tag-bar hidden"></div>
+
+      <!-- Tagged Referers Table -->
+      <div class="modal-table-wrap">
+        <table class="facet-table modal-tags-table">
+          <thead>
+            <tr>
+              <th>Tag</th>
+              <th>Referer Domain / URL</th>
+              <th>Match Type</th>
+              <th>Rollup Depth</th>
+              <th class="col-num">Requests</th>
+              <th class="col-pct">Share %</th>
+              <th class="col-bytes">Total Bytes</th>
+              <th class="col-num">Avg Latency</th>
+              <th class="col-num">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="modal-tags-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script src="./js/bundle.js"></script>
+</body>
+</html>

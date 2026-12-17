@@ -1,0 +1,790 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
+import { classifyUri } from '../classifiers/uriClassifier';
+import { classifyUserAgent, decodeW3CToken } from '../classifiers/uaClassifier';
+import { parseReferer, getRefererKeyAtDepth } from '../classifiers/refererParser';
+import { CubeQueryEngine, sliceRefererAtDepth } from '../client/worker';
+import {
+  RefererTagStore,
+  TAG_STORAGE_KEY,
+  buildTagExportRows,
+  buildTagsCsv,
+  doesRefererMatchTarget,
+  getMatchingTagsForReferer,
+} from '../client/tags';
+import {
+  ShareableViewState,
+  dateTimeLocalInputToUtcIsoHour,
+  formatTimeZoneDisplayLabel,
+  formatUtcTimestampForDisplay,
+  getSupportedTimeZones,
+  isValidTimeZone,
+  parseViewStateFromHash,
+  resolveEffectiveTimeZone,
+  serializeViewStateToHash,
+  utcIsoToDateTimeLocalInput,
+} from '../client/urlState';
+import { RawLogReader } from '../rawLogReader';
+import { startServer, writeStaticClientBundle } from '../server';
+import { CUBE_MAGIC, DictionariesPayload, FilterState } from '../types';
+
+/**
+ * Unit Tests for URI Classifier (`src/classifiers/uriClassifier.ts`)
+ */
+function runUriClassifierTests(): void {
+  console.log('[Tests] Running URI Classifier unit tests...');
+
+  // 1. Standard ArcGIS REST MapServer layer query
+  const fireQuery = classifyUri('/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query');
+  assert.strictEqual(fireQuery.serviceLabel, 'Environment/Fire_Severity_Zones (MapServer)');
+  assert.strictEqual(fireQuery.folder, 'Environment');
+  assert.strictEqual(fireQuery.serviceName, 'Fire_Severity_Zones');
+  assert.strictEqual(fireQuery.serviceType, 'MapServer');
+  assert.strictEqual(fireQuery.operation, 'query');
+  assert.strictEqual(fireQuery.isHealthProbe, false);
+
+  // 2. Dynamic arcgisoutput image filename normalization & service extraction
+  const outputImg = classifyUri(
+    '/arcgis/rest/directories/arcgisoutput/IntelligenceMilitary/MilitaryInstallations_MapServer/_ags_map8d200b89c6714e38a145b9608e1fad7e.png'
+  );
+  assert.strictEqual(
+    outputImg.normalizedStem,
+    '/arcgis/rest/directories/arcgisoutput/IntelligenceMilitary/MilitaryInstallations_MapServer/_ags_map*.png'
+  );
+  assert.strictEqual(outputImg.serviceLabel, 'IntelligenceMilitary/MilitaryInstallations (MapServer)');
+  assert.strictEqual(outputImg.folder, 'IntelligenceMilitary');
+  assert.strictEqual(outputImg.serviceName, 'MilitaryInstallations');
+  assert.strictEqual(outputImg.serviceType, 'MapServer');
+  assert.strictEqual(outputImg.operation, 'output_image');
+
+  // 3. Root-level service (no folder)
+  const rootService = classifyUri('/arcgis/rest/services/SampleWorldCities/MapServer/export');
+  assert.strictEqual(rootService.serviceLabel, 'SampleWorldCities (MapServer)');
+  assert.strictEqual(rootService.folder, null);
+  assert.strictEqual(rootService.serviceName, 'SampleWorldCities');
+  assert.strictEqual(rootService.operation, 'export');
+
+  // 4. Tile pyramid coordinate normalization
+  const tileUri = classifyUri('/arcgis/rest/services/Basemaps/California_Hillshade/MapServer/tile/12/1583/712');
+  assert.strictEqual(
+    tileUri.normalizedStem,
+    '/arcgis/rest/services/Basemaps/California_Hillshade/MapServer/tile/*/*/*'
+  );
+  assert.strictEqual(tileUri.serviceLabel, 'Basemaps/California_Hillshade (MapServer)');
+  assert.strictEqual(tileUri.operation, 'tile');
+
+  // 5. Health check endpoint detection
+  const hc = classifyUri('/arcgis/rest/info/healthCheck');
+  assert.strictEqual(hc.isHealthProbe, true);
+  assert.strictEqual(hc.operation, 'healthCheck');
+
+  // 6. Non-ArcGIS scanner probe grouping
+  const probe = classifyUri('/wp-admin/setup-config.php');
+  assert.strictEqual(probe.serviceLabel, '[System] Non-ArcGIS / Web Scanner Probes');
+  assert.strictEqual(probe.operation, 'probe');
+}
+
+/**
+ * Unit Tests for User-Agent Classifier (`src/classifiers/uaClassifier.ts`)
+ */
+function runUaClassifierTests(): void {
+  console.log('[Tests] Running User-Agent Classifier unit tests...');
+
+  // 1. Typical web browsers
+  const chrome = classifyUserAgent(
+    'Mozilla/5.0+(Windows+NT+10.0;+Win64;+x64)+AppleWebKit/537.36+(KHTML,+like+Gecko)+Chrome/151.0.0.0+Safari/537.36'
+  );
+  assert.strictEqual(chrome.category, 'browser');
+  assert.strictEqual(chrome.family, 'Chrome');
+  assert.strictEqual(chrome.isHealthProbe, false);
+
+  const edge = classifyUserAgent(
+    'Mozilla/5.0+(Windows+NT+10.0;+Win64;+x64)+AppleWebKit/537.36+(KHTML,+like+Gecko)+Chrome/151.0.0.0+Safari/537.36+Edg/151.0.0.0'
+  );
+  assert.strictEqual(edge.category, 'browser');
+  assert.strictEqual(edge.family, 'Edge');
+
+  // 2. Monitoring / Health check UAs
+  const elb = classifyUserAgent('ELB-HealthChecker/2.0');
+  assert.strictEqual(elb.category, 'monitoring');
+  assert.strictEqual(elb.family, 'ELB-HealthChecker');
+  assert.strictEqual(elb.isHealthProbe, true);
+
+  const uptime = classifyUserAgent('Mozilla/5.0+(compatible;+UptimeRobot/2.0;+http://www.uptimerobot.com/)');
+  assert.strictEqual(uptime.category, 'monitoring');
+  assert.strictEqual(uptime.family, 'UptimeRobot');
+  assert.strictEqual(uptime.isHealthProbe, true);
+
+  // 3. GIS Desktop & SDK Clients
+  const pro = classifyUserAgent('ArcGIS+Pro/3.2.0+(00000)');
+  assert.strictEqual(pro.category, 'gis');
+  assert.strictEqual(pro.family, 'ArcGIS Pro');
+
+  const qgis = classifyUserAgent('Mozilla/5.0+QGIS/33404/Windows+11+Version+2009');
+  assert.strictEqual(qgis.category, 'gis');
+  assert.strictEqual(qgis.family, 'QGIS');
+
+  // 4. Bots & Scripts
+  const trove = classifyUserAgent('Trove/1.0');
+  assert.strictEqual(trove.category, 'bot_script');
+  assert.strictEqual(trove.family, 'Trove');
+
+  const pyReq = classifyUserAgent('python-requests/2.34.2');
+  assert.strictEqual(pyReq.category, 'bot_script');
+  assert.strictEqual(pyReq.family, 'python-requests');
+
+  const deedlore = classifyUserAgent('DeedloreReports/1.0');
+  assert.strictEqual(deedlore.category, 'bot_script');
+  assert.strictEqual(deedlore.family, 'DeedloreReports');
+
+  const emptyUa = classifyUserAgent('-');
+  assert.strictEqual(emptyUa.category, 'bot_script');
+  assert.strictEqual(emptyUa.family, '(Missing UA)');
+
+  // 5. W3C token decoder
+  assert.strictEqual(decodeW3CToken('ArcGIS+Pro/3.2'), 'ArcGIS Pro/3.2');
+}
+
+/**
+ * Unit Tests for Referer Parser & Dynamic Subdomain Depth Slicer (`src/classifiers/refererParser.ts`)
+ */
+function runRefererParserTests(): void {
+  console.log('[Tests] Running Referer Parser & Subdomain Depth unit tests...');
+
+  // 1. Multi-level .ca.gov subdomain slicing
+  const caloes = parseReferer('https://myhazards.caloes.ca.gov/map/index.html?id=12');
+  assert.strictEqual(caloes.host, 'myhazards.caloes.ca.gov');
+  assert.strictEqual(caloes.isIpOrSpecial, false);
+  assert.deepStrictEqual(caloes.revLabels, ['gov', 'ca', 'caloes', 'myhazards']);
+  assert.strictEqual(getRefererKeyAtDepth(caloes, 2), 'ca.gov');
+  assert.strictEqual(getRefererKeyAtDepth(caloes, 3), 'caloes.ca.gov');
+  assert.strictEqual(getRefererKeyAtDepth(caloes, 4), 'myhazards.caloes.ca.gov');
+  assert.strictEqual(getRefererKeyAtDepth(caloes, 0), 'myhazards.caloes.ca.gov');
+  assert.strictEqual(getRefererKeyAtDepth(caloes, -1), 'https://myhazards.caloes.ca.gov/map/index.html?id=12');
+
+  // 2. Conservation maps subdomain slicing
+  const cons = parseReferer('https://maps.conservation.ca.gov/cgs/fam/');
+  assert.strictEqual(getRefererKeyAtDepth(cons, 2), 'ca.gov');
+  assert.strictEqual(getRefererKeyAtDepth(cons, 3), 'conservation.ca.gov');
+  assert.strictEqual(getRefererKeyAtDepth(cons, 4), 'maps.conservation.ca.gov');
+  assert.strictEqual(sliceRefererAtDepth(cons, 3), 'conservation.ca.gov');
+
+  // 3. Raw IPv4 referer must not split octets as domain TLD labels
+  const ipRef = parseReferer('http://32.185.201.223/portal/home');
+  assert.strictEqual(ipRef.isIpOrSpecial, true);
+  assert.strictEqual(getRefererKeyAtDepth(ipRef, 2), '32.185.201.223');
+  assert.strictEqual(getRefererKeyAtDepth(ipRef, 3), '32.185.201.223');
+  assert.strictEqual(getRefererKeyAtDepth(ipRef, 4), '32.185.201.223');
+
+  // 4. Direct / missing referer ('-')
+  const direct = parseReferer('-');
+  assert.strictEqual(direct.isIpOrSpecial, true);
+  assert.strictEqual(getRefererKeyAtDepth(direct, 2), '(Direct / None)');
+  assert.strictEqual(getRefererKeyAtDepth(direct, -1), '(Direct / None)');
+}
+
+/**
+ * Unit Tests for Referer Tag Store, Domain Hierarchy Matcher & CSV Export (`src/client/tags.ts`)
+ */
+function runRefererTagTests(): void {
+  console.log('[Tests] Running Referer Tag Store, Domain Hierarchy & CSV unit tests...');
+
+  // 1. Exact + dot-boundary domain hierarchy matching
+  const exact = doesRefererMatchTarget('conservation.ca.gov', 'conservation.ca.gov');
+  assert.strictEqual(exact.matched, true);
+  assert.strictEqual(exact.isDirect, true);
+
+  const sub = doesRefererMatchTarget('maps.conservation.ca.gov', 'conservation.ca.gov');
+  assert.strictEqual(sub.matched, true);
+  assert.strictEqual(sub.isDirect, false);
+
+  const deepUrl = doesRefererMatchTarget(
+    'https://maps.conservation.ca.gov/cgs/fam/?layer=1',
+    'conservation.ca.gov'
+  );
+  assert.strictEqual(deepUrl.matched, true);
+  assert.strictEqual(deepUrl.isDirect, false);
+
+  // Must NOT match partial label suffix ("fakeconservation.ca.gov" vs "conservation.ca.gov")
+  const falseSuffix = doesRefererMatchTarget('fakeconservation.ca.gov', 'conservation.ca.gov');
+  assert.strictEqual(falseSuffix.matched, false);
+
+  // Parent domain ("ca.gov") must NOT match a more specific child target ("conservation.ca.gov")
+  const parentVsChild = doesRefererMatchTarget('ca.gov', 'conservation.ca.gov');
+  assert.strictEqual(parentVsChild.matched, false);
+
+  // Direct / None matching
+  assert.strictEqual(doesRefererMatchTarget('(Direct / None)', '(Direct / None)').matched, true);
+  assert.strictEqual(doesRefererMatchTarget('ca.gov', '(Direct / None)').matched, false);
+
+  // IP literal must not match partial octet suffixes
+  assert.strictEqual(doesRefererMatchTarget('http://32.185.201.223/home', '32.185.201.223').matched, true);
+  assert.strictEqual(doesRefererMatchTarget('132.185.201.223', '32.185.201.223').matched, false);
+
+  // 2. RefererTagStore CRUD & Storage Persistence
+  const backingMap = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => backingMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      backingMap.set(k, v);
+    },
+  };
+
+  const store = new RefererTagStore(mockStorage);
+  assert.strictEqual(store.getTags().length, 0);
+
+  const tagAgency = store.createTag('Internal Agency', '#38bdf8');
+  const tagPartner = store.createTag('Partner, Inc.', '#22c55e');
+  assert.strictEqual(store.getTags().length, 2);
+
+  // One-click toggle adds then removes
+  const added1 = store.toggleRefererOnTag(tagAgency.id, 'conservation.ca.gov', 3);
+  assert.strictEqual(added1, true);
+  assert.strictEqual(store.isDirectlyTagged(tagAgency.id, 'conservation.ca.gov'), true);
+
+  store.addRefererToTag(tagAgency.id, 'caloes.ca.gov', 3);
+  store.addRefererToTag(tagPartner.id, 'maps.conservation.ca.gov', 4);
+
+  // Verify getMatchingTagsForReferer returns direct + inherited badges
+  const matchesForMaps = getMatchingTagsForReferer('maps.conservation.ca.gov', store.getTags());
+  assert.strictEqual(matchesForMaps.length, 2);
+  const agencyMatch = matchesForMaps.find((m) => m.tagId === tagAgency.id)!;
+  const partnerMatch = matchesForMaps.find((m) => m.tagId === tagPartner.id)!;
+  assert.strictEqual(agencyMatch.isDirect, false);
+  assert.strictEqual(agencyMatch.matchedViaKey, 'conservation.ca.gov');
+  assert.strictEqual(partnerMatch.isDirect, true);
+
+  // Verify persistence reload from mockStorage
+  assert.ok(backingMap.has(TAG_STORAGE_KEY));
+  const reloadedStore = new RefererTagStore(mockStorage);
+  assert.strictEqual(reloadedStore.getTags().length, 2);
+  assert.deepStrictEqual(reloadedStore.getAllTaggedKeys(), [
+    'conservation.ca.gov',
+    'caloes.ca.gov',
+    'maps.conservation.ca.gov',
+  ]);
+
+  // Verify CSV export generation & RFC-4180 escaping
+  const exportRows = buildTagExportRows({
+    tags: reloadedStore.getTags(),
+    filterTagId: null,
+    refererMetricsByKey: {
+      'conservation.ca.gov': {
+        key: 'conservation.ca.gov',
+        count: 12500,
+        bytes: 5120000,
+        totalTimeMs: 250000,
+        avgTimeMs: 20.0,
+        percent: 12.5,
+      },
+      'maps.conservation.ca.gov': {
+        key: 'maps.conservation.ca.gov',
+        count: 8400,
+        bytes: 3200000,
+        totalTimeMs: 126000,
+        avgTimeMs: 15.0,
+        percent: 8.4,
+      },
+    },
+    activeDepth: 4,
+    includeSubdomainMatches: true,
+  });
+
+  const csv = buildTagsCsv(exportRows);
+  assert.ok(
+    csv.startsWith('Tag Name,Referer,Match Type,Rollup Depth,Requests,Share %,Total Bytes,Avg Latency (ms)\r\n'),
+    'CSV must start with standard RFC-4180 header line'
+  );
+  assert.ok(csv.includes('"Partner, Inc.",maps.conservation.ca.gov,Direct'), 'Tag name with comma must be properly quoted in CSV');
+  assert.ok(
+    csv.includes('Internal Agency,maps.conservation.ca.gov,Inherited (via conservation.ca.gov)'),
+    'CSV must include inherited subdomain row when includeSubdomainMatches is true'
+  );
+
+  // Toggle off and delete tag
+  const toggledOff = reloadedStore.toggleRefererOnTag(tagAgency.id, 'conservation.ca.gov', 3);
+  assert.strictEqual(toggledOff, false);
+  assert.strictEqual(reloadedStore.deleteTag(tagPartner.id), true);
+  assert.strictEqual(reloadedStore.getTags().length, 1);
+}
+
+/**
+ * Integration Tests for Preprocessed Binary Cube, Dictionaries, and CubeQueryEngine
+ */
+function runCubeIntegrationTests(projectRoot: string): DictionariesPayload {
+  console.log('[Tests] Running Binary Cube & CubeQueryEngine integration tests...');
+
+  const dictPath = path.join(projectRoot, 'data', 'dictionaries.json');
+  const cubePath = path.join(projectRoot, 'data', 'cube.bin');
+
+  assert.ok(fs.existsSync(dictPath), 'data/dictionaries.json must exist');
+  assert.ok(fs.existsSync(cubePath), 'data/cube.bin must exist');
+
+  const dicts = JSON.parse(fs.readFileSync(dictPath, 'utf8')) as DictionariesPayload;
+  const cubeBuf = fs.readFileSync(cubePath);
+  const cubeAb = cubeBuf.buffer.slice(cubeBuf.byteOffset, cubeBuf.byteOffset + cubeBuf.byteLength);
+
+  // Verify binary cube header
+  const view = new DataView(cubeAb, 0, 16);
+  assert.strictEqual(view.getUint32(0, true), CUBE_MAGIC, 'Magic header must match IISC');
+  assert.strictEqual(view.getUint32(8, true), dicts.stats.totalTuples, 'Row count in cube header must match stats');
+
+  const engine = new CubeQueryEngine(dicts, cubeAb);
+
+  // Scenario 1: Full 105-day query in Service mode vs Raw URI mode
+  const baseFilter: FilterState = {
+    startHourIdx: 0,
+    endHourIdx: dicts.hours.length - 1,
+    excludeHealthChecks: false,
+    uriMode: 'service',
+    uaMode: 'category',
+    refererDepth: 3,
+    selectedServiceIds: [],
+    selectedUriIds: [],
+    selectedUaCategories: [],
+    selectedUaIds: [],
+    selectedRefererKeys: [],
+    selectedStatuses: [],
+  };
+
+  const resService = engine.executeQuery(baseFilter);
+  assert.strictEqual(
+    resService.totalRequests,
+    dicts.stats.totalRequests,
+    'Unfiltered totalRequests must match global stats.totalRequests'
+  );
+  assert.ok(resService.uriRows.length > 0, 'Service rows must be populated');
+  assert.strictEqual(resService.hourOfDayHistogram.length, 24);
+  assert.strictEqual(resService.dayOfWeekHistogram.length, 7);
+
+  // Verify sum of Hour-of-Day histogram equals totalRequests
+  const hodSum = resService.hourOfDayHistogram.reduce((acc, v) => acc + v, 0);
+  assert.strictEqual(hodSum, resService.totalRequests, 'Hour-of-Day histogram sum must equal totalRequests');
+
+  // Verify Raw URI mode preserves exact total request count
+  const resRawUri = engine.executeQuery({ ...baseFilter, uriMode: 'raw' });
+  assert.strictEqual(resRawUri.totalRequests, resService.totalRequests);
+  assert.ok(resRawUri.totalDistinctUris > resService.totalDistinctUris, 'Raw URI mode should have more distinct items than grouped Service mode');
+
+  // Scenario 2: Exclude Health Checks filter removes monitoring health checks
+  const resNoHealth = engine.executeQuery({ ...baseFilter, excludeHealthChecks: true });
+  assert.ok(
+    resNoHealth.totalRequests < resService.totalRequests,
+    'Excluding health checks must reduce total requests'
+  );
+  const monitoringRow = resNoHealth.uaRows.find((r) => r.key === 'monitoring');
+  assert.strictEqual(monitoringRow, undefined, 'Monitoring category should have 0 requests when health checks are excluded');
+
+  // Scenario 3: Dynamic Referer Depth Rollup (Depth 2 vs Depth 3 vs Depth 4)
+  const resDepth2 = engine.executeQuery({ ...baseFilter, refererDepth: 2 });
+  const resDepth3 = engine.executeQuery({ ...baseFilter, refererDepth: 3 });
+  const resDepth4 = engine.executeQuery({ ...baseFilter, refererDepth: 4 });
+
+  const caGovDepth2 = resDepth2.refererRows.find((r) => r.key === 'ca.gov');
+  assert.ok(caGovDepth2 && caGovDepth2.count > 1_000_000, 'ca.gov at Depth 2 must roll up all *.ca.gov traffic');
+
+  const waterboardsDepth3 = resDepth3.refererRows.find((r) => r.key === 'waterboards.ca.gov');
+  const caloesDepth3 = resDepth3.refererRows.find((r) => r.key === 'caloes.ca.gov');
+  const conservationDepth3 = resDepth3.refererRows.find((r) => r.key === 'conservation.ca.gov');
+  assert.ok(waterboardsDepth3 && waterboardsDepth3.count > 0, 'waterboards.ca.gov should appear at Depth 3');
+  assert.ok(caloesDepth3 && caloesDepth3.count > 0, 'caloes.ca.gov should appear at Depth 3');
+  assert.ok(conservationDepth3 && conservationDepth3.count > 0, 'conservation.ca.gov should appear at Depth 3');
+  assert.ok(
+    resDepth4.totalDistinctReferers > resDepth3.totalDistinctReferers,
+    'Depth 4 should have more distinct referer groups than Depth 3'
+  );
+
+  // Scenario 4: Cross-facet filtering (filtering by a specific Referer key and Status 200)
+  const resFiltered = engine.executeQuery({
+    ...baseFilter,
+    refererDepth: 3,
+    selectedRefererKeys: ['caloes.ca.gov'],
+    selectedStatuses: [200],
+  });
+  assert.ok(resFiltered.totalRequests > 0 && resFiltered.totalRequests < caloesDepth3!.count + 1);
+  assert.strictEqual(resFiltered.statusBreakdown.length, 1);
+  assert.strictEqual(resFiltered.statusBreakdown[0].status, 200);
+
+  // Scenario 5: Referer Tag Filtering & Cross-Depth Tagged Referer Metrics
+  const resTagFiltered = engine.executeQuery({
+    ...baseFilter,
+    refererDepth: 4,
+    selectedTagIds: ['tag_agency'],
+    tagFilterKeys: ['conservation.ca.gov', 'caloes.ca.gov'],
+    taggedRefererKeys: ['conservation.ca.gov', 'caloes.ca.gov'],
+  });
+  assert.strictEqual(
+    resTagFiltered.totalRequests,
+    conservationDepth3!.count + caloesDepth3!.count,
+    'Filtering by tag containing conservation.ca.gov + caloes.ca.gov at Depth 4 must equal sum of their Depth 3 counts'
+  );
+  assert.ok(
+    resTagFiltered.refererMetricsByKey &&
+      resTagFiltered.refererMetricsByKey['conservation.ca.gov']?.count === conservationDepth3!.count,
+    'refererMetricsByKey must return exact rolled-up count for tagged parent domain conservation.ca.gov even when viewing Depth 4'
+  );
+
+  // Scenario 6: Timezone-Aware Hour-of-Day, Day-of-Week, and Time-Series Bucketing
+  // Hour index 0 is 2026-09-01T00:00:00Z (Tuesday 00:00 UTC, which is Monday 2026-08-31 17:00 PDT in America/Los_Angeles)
+  const singleHourUtc = engine.executeQuery({
+    ...baseFilter,
+    startHourIdx: 0,
+    endHourIdx: 0,
+    displayTimeZone: 'UTC',
+  });
+  const singleHourLa = engine.executeQuery({
+    ...baseFilter,
+    startHourIdx: 0,
+    endHourIdx: 0,
+    displayTimeZone: 'America/Los_Angeles',
+  });
+  assert.strictEqual(
+    singleHourLa.totalRequests,
+    singleHourUtc.totalRequests,
+    'Changing display timezone must preserve exact total request count'
+  );
+  assert.strictEqual(
+    singleHourUtc.hourOfDayHistogram[0],
+    singleHourUtc.totalRequests,
+    '2026-09-01T00:00:00Z in UTC must land in Hour-of-Day bucket 00'
+  );
+  assert.strictEqual(
+    singleHourLa.hourOfDayHistogram[17],
+    singleHourLa.totalRequests,
+    '2026-09-01T00:00:00Z in America/Los_Angeles (PDT, UTC-7) must land in Hour-of-Day bucket 17'
+  );
+  assert.strictEqual(
+    singleHourUtc.dayOfWeekHistogram[2],
+    singleHourUtc.totalRequests,
+    '2026-09-01T00:00:00Z in UTC is Tuesday (day index 2)'
+  );
+  assert.strictEqual(
+    singleHourLa.dayOfWeekHistogram[1],
+    singleHourLa.totalRequests,
+    '2026-09-01T00:00:00Z in America/Los_Angeles is Monday 2026-08-31 17:00 PDT (day index 1)'
+  );
+  assert.ok(
+    singleHourLa.timeSeries[0].label.startsWith('2026-08-31 17:00'),
+    `Expected hourly timeSeries label in America/Los_Angeles to start with "2026-08-31 17:00", got "${singleHourLa.timeSeries[0].label}"`
+  );
+
+  return dicts;
+}
+
+/**
+ * Unit Tests for Timezone Conversion & Shareable URL Hash Anchor State (`src/client/urlState.ts`)
+ */
+function runTimezoneAndUrlHashTests(): void {
+  console.log('[Tests] Running Timezone & URL Hash State unit tests...');
+
+  // 1. Timezone validation & effective timezone resolution
+  assert.strictEqual(isValidTimeZone('UTC'), true);
+  assert.strictEqual(isValidTimeZone('America/Los_Angeles'), true);
+  assert.strictEqual(isValidTimeZone('Invalid/NoSuchZone_123'), false);
+
+  assert.strictEqual(resolveEffectiveTimeZone('utc', 'America/New_York', 'America/Los_Angeles'), 'UTC');
+  assert.strictEqual(
+    resolveEffectiveTimeZone('local', 'America/New_York', 'America/Los_Angeles'),
+    'America/Los_Angeles'
+  );
+  assert.strictEqual(
+    resolveEffectiveTimeZone('custom', 'America/New_York', 'America/Los_Angeles'),
+    'America/New_York'
+  );
+
+  const zones = getSupportedTimeZones();
+  assert.ok(zones.includes('UTC'));
+  assert.ok(zones.includes('America/Los_Angeles'));
+  assert.ok(zones.includes('America/New_York'));
+
+  const labelLa = formatTimeZoneDisplayLabel('America/Los_Angeles', '2026-09-01T00:00:00Z');
+  assert.ok(labelLa.includes('America/Los_Angeles'));
+
+  // 2. DateTime-local input <-> UTC ISO hour round-trip in UTC, PDT (-07:00), PST (-08:00), and Tokyo (+09:00)
+  const sampleSummerUtc = '2026-09-01T07:00:00Z';
+  assert.strictEqual(utcIsoToDateTimeLocalInput(sampleSummerUtc, 'UTC'), '2026-09-01T07:00');
+  assert.strictEqual(
+    utcIsoToDateTimeLocalInput(sampleSummerUtc, 'America/Los_Angeles'),
+    '2026-09-01T00:00'
+  );
+  assert.strictEqual(
+    dateTimeLocalInputToUtcIsoHour('2026-09-01T00:00', 'America/Los_Angeles'),
+    sampleSummerUtc
+  );
+
+  const sampleWinterUtc = '2026-12-01T08:00:00Z';
+  assert.strictEqual(
+    utcIsoToDateTimeLocalInput(sampleWinterUtc, 'America/Los_Angeles'),
+    '2026-12-01T00:00'
+  );
+  assert.strictEqual(
+    dateTimeLocalInputToUtcIsoHour('2026-12-01T00:00', 'America/Los_Angeles'),
+    sampleWinterUtc
+  );
+
+  const sampleTokyoUtc = '2026-10-15T15:00:00Z';
+  assert.strictEqual(
+    utcIsoToDateTimeLocalInput(sampleTokyoUtc, 'Asia/Tokyo'),
+    '2026-10-16T00:00'
+  );
+  assert.strictEqual(
+    dateTimeLocalInputToUtcIsoHour('2026-10-16T00:00', 'Asia/Tokyo'),
+    sampleTokyoUtc
+  );
+
+  // 3. Raw log timestamp formatting
+  assert.strictEqual(
+    formatUtcTimestampForDisplay('2026-09-01', '00:15:30', 'UTC'),
+    '2026-09-01 00:15:30'
+  );
+  const formattedLa = formatUtcTimestampForDisplay(
+    '2026-09-01',
+    '00:15:30',
+    'America/Los_Angeles'
+  );
+  assert.ok(
+    formattedLa.startsWith('2026-08-31 17:15:30'),
+    `Expected raw log timestamp in America/Los_Angeles to start with "2026-08-31 17:15:30", got "${formattedLa}"`
+  );
+
+  // 4. URL Hash Anchor serialization & parsing round-trip
+  const sampleHours = [
+    '2026-09-01T00:00:00Z',
+    '2026-09-01T01:00:00Z',
+    '2026-09-01T02:00:00Z',
+    '2026-09-01T03:00:00Z',
+    '2026-09-01T04:00:00Z',
+  ];
+
+  const defaultState: ShareableViewState = {
+    filter: {
+      startHourIdx: 0,
+      endHourIdx: 4,
+      excludeHealthChecks: false,
+      uriMode: 'service',
+      uaMode: 'category',
+      refererDepth: 3,
+      selectedServiceIds: [],
+      selectedUriIds: [],
+      selectedUaCategories: [],
+      selectedUaIds: [],
+      selectedRefererKeys: [],
+      selectedStatuses: [],
+      selectedTagIds: [],
+      tagFilterKeys: [],
+      taggedRefererKeys: [],
+      displayTimeZone: 'UTC',
+    },
+    tzMode: 'utc',
+    customTimeZone: 'America/Los_Angeles',
+    uriSearch: '',
+    uaSearch: '',
+    refererSearch: '',
+    rawSearch: '',
+    timeSeriesMetric: 'count',
+    activeTab: 'facets',
+  };
+
+  const originalState: ShareableViewState = {
+    filter: {
+      startHourIdx: 1,
+      endHourIdx: 3,
+      excludeHealthChecks: true,
+      uriMode: 'raw',
+      uaMode: 'raw',
+      refererDepth: 4,
+      selectedServiceIds: [12, 34],
+      selectedUriIds: [56],
+      selectedUaCategories: ['browser', 'gis'],
+      selectedUaIds: [78],
+      selectedRefererKeys: ['maps.conservation.ca.gov', '(Direct / None)'],
+      selectedStatuses: [200, 4],
+      selectedTagIds: ['tag_agency'],
+      tagFilterKeys: ['conservation.ca.gov'],
+      taggedRefererKeys: ['conservation.ca.gov'],
+      displayTimeZone: 'America/New_York',
+    },
+    tzMode: 'custom',
+    customTimeZone: 'America/New_York',
+    uriSearch: 'Fire_Severity',
+    uaSearch: 'Chrome',
+    refererSearch: 'conservation',
+    rawSearch: 'geometry',
+    timeSeriesMetric: 'bytes',
+    activeTab: 'raw',
+  };
+
+  const hashStr = serializeViewStateToHash(originalState, sampleHours);
+  assert.ok(hashStr.includes('start=2026-09-01T01%3A00%3A00Z'));
+  assert.ok(hashStr.includes('end=2026-09-01T03%3A00%3A00Z'));
+  assert.ok(hashStr.includes('tzMode=custom'));
+  assert.ok(hashStr.includes('tz=America%2FNew_York'));
+
+  const restored = parseViewStateFromHash(`#${hashStr}`, sampleHours, defaultState);
+  assert.ok(restored, 'parseViewStateFromHash must return a valid ShareableViewState');
+  assert.strictEqual(restored!.filter.startHourIdx, 1);
+  assert.strictEqual(restored!.filter.endHourIdx, 3);
+  assert.strictEqual(restored!.filter.excludeHealthChecks, true);
+  assert.strictEqual(restored!.filter.uriMode, 'raw');
+  assert.strictEqual(restored!.filter.uaMode, 'raw');
+  assert.strictEqual(restored!.filter.refererDepth, 4);
+  assert.deepStrictEqual(restored!.filter.selectedServiceIds, [12, 34]);
+  assert.deepStrictEqual(restored!.filter.selectedUriIds, [56]);
+  assert.deepStrictEqual(restored!.filter.selectedUaCategories, ['browser', 'gis']);
+  assert.deepStrictEqual(restored!.filter.selectedUaIds, [78]);
+  assert.deepStrictEqual(restored!.filter.selectedRefererKeys, [
+    'maps.conservation.ca.gov',
+    '(Direct / None)',
+  ]);
+  assert.deepStrictEqual(restored!.filter.selectedStatuses, [200, 4]);
+  assert.deepStrictEqual(restored!.filter.selectedTagIds, ['tag_agency']);
+  assert.deepStrictEqual(restored!.filter.tagFilterKeys, ['conservation.ca.gov']);
+  assert.strictEqual(restored!.tzMode, 'custom');
+  assert.strictEqual(restored!.customTimeZone, 'America/New_York');
+  assert.strictEqual(restored!.filter.displayTimeZone, 'America/New_York');
+  assert.strictEqual(restored!.uriSearch, 'Fire_Severity');
+  assert.strictEqual(restored!.uaSearch, 'Chrome');
+  assert.strictEqual(restored!.refererSearch, 'conservation');
+  assert.strictEqual(restored!.rawSearch, 'geometry');
+  assert.strictEqual(restored!.timeSeriesMetric, 'bytes');
+  assert.strictEqual(restored!.activeTab, 'raw');
+}
+
+/**
+ * End-to-End Tests for RawLogReader and HTTP Server Endpoints (`/`, `/js/bundle.js`, `/js/worker.js`, `/data/*`, `/api/raw-logs`)
+ */
+async function runServerEndToEndTests(projectRoot: string, dicts: DictionariesPayload): Promise<void> {
+  console.log('[Tests] Running HTTP Server & RawLogReader end-to-end tests...');
+
+  // Direct RawLogReader check
+  const reader = new RawLogReader(projectRoot, dicts);
+  const sampleFilter: FilterState = {
+    startHourIdx: 0,
+    endHourIdx: 24,
+    excludeHealthChecks: true,
+    uriMode: 'service',
+    uaMode: 'category',
+    refererDepth: 3,
+    selectedServiceIds: [],
+    selectedUriIds: [],
+    selectedUaCategories: [],
+    selectedUaIds: [],
+    selectedRefererKeys: ['caloes.ca.gov'],
+    selectedStatuses: [200],
+  };
+
+  const readerResult = await reader.queryRawLogs({
+    filter: sampleFilter,
+    limit: 5,
+    offset: 0,
+  });
+  assert.strictEqual(readerResult.records.length, 5);
+  for (const rec of readerResult.records) {
+    assert.strictEqual(rec.status, 200);
+    assert.ok(rec.referer.toLowerCase().includes('caloes.ca.gov'));
+  }
+
+  // Verify RawLogReader with Referer Tag filter at Depth 4 matching parent domain at Depth 3
+  const tagReaderResult = await reader.queryRawLogs({
+    filter: {
+      ...sampleFilter,
+      refererDepth: 4,
+      selectedRefererKeys: [],
+      selectedTagIds: ['tag_agency'],
+      tagFilterKeys: ['conservation.ca.gov'],
+    },
+    limit: 5,
+    offset: 0,
+  });
+  assert.strictEqual(tagReaderResult.records.length, 5);
+  for (const rec of tagReaderResult.records) {
+    assert.ok(rec.referer.toLowerCase().includes('conservation.ca.gov'));
+  }
+
+  // Verify static bundle generation for serverless / standalone browser mode
+  writeStaticClientBundle(projectRoot);
+  const staticBundlePath = path.join(projectRoot, 'public', 'js', 'bundle.js');
+  const staticWorkerPath = path.join(projectRoot, 'public', 'js', 'worker.js');
+  const readmePath = path.join(projectRoot, 'README.md');
+  assert.ok(fs.existsSync(staticBundlePath), 'public/js/bundle.js must exist for standalone browser mode');
+  assert.ok(fs.existsSync(staticWorkerPath), 'public/js/worker.js must exist for static server mode');
+  assert.ok(fs.existsSync(readmePath), 'README.md must exist at project root');
+  const staticBundleContent = fs.readFileSync(staticBundlePath, 'utf8');
+  assert.ok(staticBundleContent.includes('__INLINE_WORKER_SOURCE__'), 'bundle.js must embed inline worker source for file:// mode');
+  assert.ok(staticBundleContent.includes('__modules["tags"]'), 'bundle.js must include the RefererTagStore tags module');
+  assert.ok(staticBundleContent.includes('__modules["urlState"]'), 'bundle.js must include the urlState module for timezone & URL anchor sharing');
+
+  // Start HTTP server on an ephemeral port
+  const srv = await startServer(0);
+  try {
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 3456;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Verify HTML index page
+    const resIndex = await fetch(`${baseUrl}/`);
+    assert.strictEqual(resIndex.status, 200);
+    const html = await resIndex.text();
+    assert.ok(html.includes('ArcGIS Enterprise IIS Traffic Explorer'));
+    assert.ok(html.includes('data-tz-mode="utc"') && html.includes('data-tz-mode="local"') && html.includes('data-tz-mode="custom"'));
+    assert.ok(html.includes('btn-share-view'));
+
+    // 2. Verify CSS stylesheet
+    const resCss = await fetch(`${baseUrl}/styles.css`);
+    assert.strictEqual(resCss.status, 200);
+
+    // 3. Verify bundled client JS and Web Worker JS
+    const resBundle = await fetch(`${baseUrl}/js/bundle.js`);
+    assert.strictEqual(resBundle.status, 200);
+    const bundleText = await resBundle.text();
+    assert.ok(bundleText.includes('LogViewerApp'));
+    assert.ok(bundleText.includes('serializeViewStateToHash'));
+
+    const resWorker = await fetch(`${baseUrl}/js/worker.js`);
+    assert.strictEqual(resWorker.status, 200);
+    const workerText = await resWorker.text();
+    assert.ok(workerText.includes('CubeQueryEngine'));
+
+    // 4. Verify /api/health
+    const resHealth = await fetch(`${baseUrl}/api/health`);
+    assert.strictEqual(resHealth.status, 200);
+    const healthJson = (await resHealth.json()) as { status: string; stats: { totalRequests: number } };
+    assert.strictEqual(healthJson.status, 'ok');
+    assert.strictEqual(healthJson.stats.totalRequests, dicts.stats.totalRequests);
+
+    // 5. Verify /api/raw-logs endpoint with filter & pagination
+    const apiRes = await fetch(
+      `${baseUrl}/api/raw-logs?limit=8&offset=0&filter=${encodeURIComponent(JSON.stringify(sampleFilter))}`
+    );
+    assert.strictEqual(apiRes.status, 200);
+    const apiData = (await apiRes.json()) as { records: Array<{ status: number; referer: string }>; hasMore: boolean };
+    assert.strictEqual(apiData.records.length, 8);
+    assert.strictEqual(apiData.hasMore, true);
+  } finally {
+    srv.close();
+  }
+}
+
+async function main(): Promise<void> {
+  const t0 = Date.now();
+  const projectRoot = process.cwd();
+
+  runUriClassifierTests();
+  runUaClassifierTests();
+  runRefererParserTests();
+  runRefererTagTests();
+  runTimezoneAndUrlHashTests();
+  const dicts = runCubeIntegrationTests(projectRoot);
+  await runServerEndToEndTests(projectRoot, dicts);
+
+  const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
+  console.log(`[Tests] All unit, integration, and end-to-end tests passed in ${elapsed}s!`);
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('[Tests] Test suite failed:', err);
+    process.exit(1);
+  });
+}
