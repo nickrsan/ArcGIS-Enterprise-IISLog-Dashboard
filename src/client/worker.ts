@@ -319,14 +319,20 @@ export class CubeQueryEngine {
     const endHour = Math.max(startHour, Math.min(filter.endHourIdx ?? numHours - 1, numHours - 1));
     const excludeHealth = Boolean(filter.excludeHealthChecks);
 
-    // Build fastUint8 lookup masks for each facet dimension
-    const hasServiceFilter = filter.selectedServiceIds && filter.selectedServiceIds.length > 0;
-    const hasUriFilter = filter.selectedUriIds && filter.selectedUriIds.length > 0;
+    // Build fastUint8 lookup masks for each facet dimension (ignore out-of-range IDs safely)
+    const validServiceIds = (filter.selectedServiceIds || []).filter(
+      (id) => Number.isInteger(id) && id >= 0 && id < this.dicts.services.length
+    );
+    const validUriIds = (filter.selectedUriIds || []).filter(
+      (id) => Number.isInteger(id) && id >= 0 && id < this.dicts.uris.length
+    );
+    const hasServiceFilter = validServiceIds.length > 0;
+    const hasUriFilter = validUriIds.length > 0;
     let uriAllowedMask: Uint8Array | null = null;
     if (hasServiceFilter || hasUriFilter) {
       uriAllowedMask = new Uint8Array(this.dicts.uris.length);
-      const serviceSet = hasServiceFilter ? new Set(filter.selectedServiceIds) : null;
-      const uriSet = hasUriFilter ? new Set(filter.selectedUriIds) : null;
+      const serviceSet = hasServiceFilter ? new Set(validServiceIds) : null;
+      const uriSet = hasUriFilter ? new Set(validUriIds) : null;
       for (let i = 0; i < this.dicts.uris.length; i++) {
         const sMatch = serviceSet ? serviceSet.has(this.uriToServiceId[i]) : true;
         const uMatch = uriSet ? uriSet.has(i) : true;
@@ -336,13 +342,16 @@ export class CubeQueryEngine {
       }
     }
 
+    const validUaIds = (filter.selectedUaIds || []).filter(
+      (id) => Number.isInteger(id) && id >= 0 && id < this.dicts.userAgents.length
+    );
     const hasUaCatFilter = filter.selectedUaCategories && filter.selectedUaCategories.length > 0;
-    const hasUaIdFilter = filter.selectedUaIds && filter.selectedUaIds.length > 0;
+    const hasUaIdFilter = validUaIds.length > 0;
     let uaAllowedMask: Uint8Array | null = null;
     if (hasUaCatFilter || hasUaIdFilter) {
       uaAllowedMask = new Uint8Array(this.dicts.userAgents.length);
       const catSet = hasUaCatFilter ? new Set(filter.selectedUaCategories) : null;
-      const idSet = hasUaIdFilter ? new Set(filter.selectedUaIds) : null;
+      const idSet = hasUaIdFilter ? new Set(validUaIds) : null;
       for (let i = 0; i < this.dicts.userAgents.length; i++) {
         const cMatch = catSet ? catSet.has(this.dicts.userAgents[i].category) : true;
         const iMatch = idSet ? idSet.has(i) : true;
@@ -1100,10 +1109,69 @@ export class CubeQueryEngine {
         uriList: typeof group.uris
       ): Uint8Array => {
         const mask = new Uint8Array(numUris);
-        const srvSet = new Set(srvList.map((s) => s.serviceId));
-        const uriSet = new Set(uriList.map((u) => u.uriId));
+        const srvSet = new Set<number>();
+        const srvLabelLowerSet = new Set<string>();
+        const srvTupleLowerSet = new Set<string>();
+        for (const s of srvList) {
+          if (
+            typeof s.serviceId === 'number' &&
+            s.serviceId >= 0 &&
+            s.serviceId < this.dicts.services.length &&
+            (!s.label ||
+              this.dicts.services[s.serviceId].label.trim().toLowerCase() ===
+                s.label.trim().toLowerCase())
+          ) {
+            srvSet.add(s.serviceId);
+          } else {
+            if (s.label) {
+              srvLabelLowerSet.add(s.label.trim().toLowerCase());
+            }
+            if (s.serviceName) {
+              srvTupleLowerSet.add(
+                `${(s.folder || '').toLowerCase()}|${s.serviceName.toLowerCase()}|${(
+                  s.serviceType || ''
+                ).toLowerCase()}`
+              );
+            }
+          }
+        }
+        if (srvLabelLowerSet.size > 0 || srvTupleLowerSet.size > 0) {
+          for (let sid = 0; sid < this.dicts.services.length; sid++) {
+            const se = this.dicts.services[sid];
+            const tuple = `${(se.folder || '').toLowerCase()}|${se.serviceName.toLowerCase()}|${se.serviceType.toLowerCase()}`;
+            if (
+              srvLabelLowerSet.has(se.label.trim().toLowerCase()) ||
+              srvTupleLowerSet.has(tuple)
+            ) {
+              srvSet.add(sid);
+            }
+          }
+        }
+
+        const uriSet = new Set<number>();
+        const uriStemLowerSet = new Set<string>();
+        for (const u of uriList) {
+          if (
+            typeof u.uriId === 'number' &&
+            u.uriId >= 0 &&
+            u.uriId < numUris &&
+            (!u.stem ||
+              this.dicts.uris[u.uriId].stem.trim().toLowerCase() ===
+                u.stem.trim().toLowerCase())
+          ) {
+            uriSet.add(u.uriId);
+          } else if (u.stem) {
+            uriStemLowerSet.add(u.stem.trim().toLowerCase());
+          }
+        }
+
         for (let u = 0; u < numUris; u++) {
-          if (uriSet.has(u) || srvSet.has(this.uriToServiceId[u])) {
+          if (
+            uriSet.has(u) ||
+            srvSet.has(this.uriToServiceId[u]) ||
+            (uriStemLowerSet.size > 0 &&
+              uriStemLowerSet.has(this.dicts.uris[u].stem.trim().toLowerCase()))
+          ) {
             mask[u] = 1;
           }
         }
@@ -1136,6 +1204,9 @@ export class CubeQueryEngine {
             }
             if (item.label) {
               labelLowerSet.add(item.label.trim().toLowerCase());
+            }
+            if (item.raw) {
+              labelLowerSet.add(item.raw.trim().toLowerCase());
             }
           }
         }
@@ -1364,6 +1435,8 @@ if (isBrowserWorker) {
           statuses: dicts.statuses,
           stats: dicts.stats,
           services: dicts.services,
+          uris: dicts.uris,
+          userAgents: dicts.userAgents,
         });
       } else if (msg.type === 'INIT_FROM_BUFFERS') {
         const dicts = msg.dicts as DictionariesPayload;
@@ -1375,6 +1448,8 @@ if (isBrowserWorker) {
           statuses: dicts.statuses,
           stats: dicts.stats,
           services: dicts.services,
+          uris: dicts.uris,
+          userAgents: dicts.userAgents,
         });
       } else if (msg.type === 'QUERY') {
         if (!engine) {

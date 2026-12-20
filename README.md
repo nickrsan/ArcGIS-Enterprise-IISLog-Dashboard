@@ -67,10 +67,11 @@ npm run preprocess
 2. Streams every `logs/u_ex*.log` file line-by-line using low-memory Node streams.
 3. Normalizes dynamic ArcGIS output filenames (`_ags_map<uuid>.png` → `_ags_map*.png`) and tile paths (`/tile/<z>/<y>/<x>` → `/tile/*/*/*`), classifies User-Agents, and parses Referer host labels.
 4. Writes per-day intermediate cache files to `data/cache/u_exYYMMDD.log.json` (keyed by file size and modification timestamp `mtimeMs`). Subsequent runs skip unchanged daily log files and complete in a few seconds.
-5. Emits the global lookup tables and binary cube:
+5. Loads (or seeds on first run from `data/dictionaries.json`) the persistent build-cache ID registry (`data/cache/id-registry.json`, kept on the server build cache only and never sent to the browser) so that every `serviceId`, `uriId`, `uaId`, and `refererId` is permanently locked across all future updates — even when adding **older historical log files** (e.g., `u_ex260801.log` prior to `u_ex260901.log`).
+6. Emits the global lookup tables and binary cube:
    - `data/dictionaries.json` — Hours, Services, Normalized URIs, User-Agents, Referers, Statuses, and dataset totals.
    - `data/cube.bin` — 36-byte-per-row columnar binary hourly tuple cube for zero-copy `TypedArray` loading in the browser.
-6. Emits static browser scripts (`public/js/bundle.js` and `public/js/worker.js`) so the frontend can be opened with or without the Node server.
+7. Emits static browser scripts (`public/js/bundle.js` and `public/js/worker.js`) so the frontend can be opened with or without the Node server.
 
 ---
 

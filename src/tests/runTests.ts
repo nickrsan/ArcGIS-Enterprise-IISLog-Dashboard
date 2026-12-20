@@ -1,5 +1,6 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { classifyUri } from '../classifiers/uriClassifier';
 import { classifyUserAgent, decodeW3CToken } from '../classifiers/uaClassifier';
@@ -7,6 +8,7 @@ import { parseReferer, getRefererKeyAtDepth } from '../classifiers/refererParser
 import { CubeQueryEngine, sliceRefererAtDepth } from '../client/worker';
 import {
   RefererTagStore,
+  TAG_STORAGE_BACKUP_KEY,
   TAG_STORAGE_KEY,
   buildTagExportRows,
   buildTagsCsv,
@@ -26,6 +28,7 @@ import {
   utcIsoToDateTimeLocalInput,
 } from '../client/urlState';
 import {
+  RULE_STORAGE_BACKUP_KEY,
   RULE_STORAGE_KEY,
   RewriteRuleStore,
   buildServiceUriRegex,
@@ -36,6 +39,12 @@ import {
   generatePolicySummaryMarkdown,
 } from '../client/ruleBuilder';
 import { FacetTablesRenderer } from '../client/tables';
+import {
+  DailyCachePayload,
+  ID_REGISTRY_FILENAME,
+  loadOrSeedIdRegistry,
+  mergeDailyCaches,
+} from '../preprocess';
 import { RawLogReader } from '../rawLogReader';
 import { startServer, writeStaticClientBundle } from '../server';
 import { CUBE_MAGIC, DictionariesPayload, FilterState } from '../types';
@@ -1170,6 +1179,429 @@ async function runServerEndToEndTests(projectRoot: string, dicts: DictionariesPa
   }
 }
 
+/**
+ * Unit & Integration Tests for Persistent Build-Cache ID Registry (`id-registry.json`),
+ * Prepending Older Historical Log Files, Client-Side Canonical Key Reconciliation,
+ * and Non-Destructive `localStorage` Backup Protection.
+ */
+async function runPersistentIdAndReconciliationTests(
+  projectRoot: string,
+  dicts: DictionariesPayload
+): Promise<void> {
+  console.log('[Tests] Running Persistent ID Registry & Client Reconciliation tests...');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'iis-id-stability-test-'));
+  try {
+    const tmpDataDir = path.join(tmpRoot, 'data');
+    const tmpCacheDir = path.join(tmpDataDir, 'cache');
+    fs.mkdirSync(tmpCacheDir, { recursive: true });
+
+    // 1. Verify seeding id-registry.json from an existing dictionaries.json when id-registry.json is absent
+    const sampleExistingDicts: DictionariesPayload = {
+      hours: ['2026-09-01T00:00:00Z'],
+      services: [
+        {
+          id: 0,
+          label: 'Environment/Fire_Severity_Zones (MapServer)',
+          folder: 'Environment',
+          serviceName: 'Fire_Severity_Zones',
+          serviceType: 'MapServer',
+        },
+        {
+          id: 1,
+          label: 'Water/Groundwater_Basins (FeatureServer)',
+          folder: 'Water',
+          serviceName: 'Groundwater_Basins',
+          serviceType: 'FeatureServer',
+        },
+      ],
+      uris: [
+        {
+          id: 0,
+          stem: '/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query',
+          serviceId: 0,
+          operation: 'query',
+          isHealthProbe: false,
+        },
+        {
+          id: 1,
+          stem: '/arcgis/rest/services/Water/Groundwater_Basins/FeatureServer/0/query',
+          serviceId: 1,
+          operation: 'query',
+          isHealthProbe: false,
+        },
+      ],
+      userAgents: [
+        {
+          id: 0,
+          raw: 'Trove/1.0',
+          display: 'Trove/1.0',
+          category: 'bot_script',
+          family: 'Trove',
+          isHealthProbe: false,
+        },
+        {
+          id: 1,
+          raw: 'ArcGISPro/3.2',
+          display: 'ArcGISPro/3.2',
+          category: 'gis',
+          family: 'ArcGIS Pro',
+          isHealthProbe: false,
+        },
+      ],
+      referers: [
+        {
+          id: 0,
+          raw: 'https://maps.conservation.ca.gov/fire/',
+          host: 'maps.conservation.ca.gov',
+          revLabels: ['gov', 'ca', 'conservation', 'maps'],
+          isIpOrSpecial: false,
+        },
+      ],
+      statuses: [200],
+      stats: {
+        totalRequests: 100,
+        totalBytes: 50000,
+        totalTimeMs: 1200,
+        totalFiles: 1,
+        totalTuples: 2,
+        startDate: '2026-09-01T00:00:00Z',
+        endDate: '2026-09-01T00:00:00Z',
+      },
+    };
+
+    fs.writeFileSync(path.join(tmpDataDir, 'dictionaries.json'), JSON.stringify(sampleExistingDicts));
+    const seededReg = loadOrSeedIdRegistry(tmpCacheDir, tmpDataDir);
+    assert.ok(
+      fs.existsSync(path.join(tmpCacheDir, ID_REGISTRY_FILENAME)),
+      'loadOrSeedIdRegistry must create id-registry.json when seeding from existing dictionaries.json'
+    );
+    assert.deepStrictEqual(seededReg.services, [
+      'Environment/Fire_Severity_Zones (MapServer)',
+      'Water/Groundwater_Basins (FeatureServer)',
+    ]);
+    assert.deepStrictEqual(seededReg.uris, [
+      '/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query',
+      '/arcgis/rest/services/Water/Groundwater_Basins/FeatureServer/0/query',
+    ]);
+    assert.deepStrictEqual(seededReg.userAgents, ['Trove/1.0', 'ArcGISPro/3.2']);
+    assert.deepStrictEqual(seededReg.referers, ['https://maps.conservation.ca.gov/fire/']);
+
+    // 2. Simulate preprocessing September log (u_ex260901.log) first, then prepending an OLDER August log (u_ex260801.log)
+    const sepCache: DailyCachePayload = {
+      version: 1,
+      fileName: 'u_ex260901.log',
+      fileSize: 1024,
+      mtimeMs: 1000,
+      totalLines: 50,
+      hours: ['2026-09-01T00:00:00Z'],
+      uris: [
+        '/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query',
+        '/arcgis/rest/services/Water/Groundwater_Basins/FeatureServer/0/query',
+      ],
+      userAgents: ['Trove/1.0', 'ArcGISPro/3.2'],
+      referers: ['https://maps.conservation.ca.gov/fire/'],
+      tuples: [
+        { h: 0, u: 0, a: 0, r: 0, s: 200, c: 30, b: 15000, t: 600 },
+        { h: 0, u: 1, a: 1, r: 0, s: 200, c: 20, b: 10000, t: 400 },
+      ],
+    };
+    fs.writeFileSync(
+      path.join(tmpCacheDir, 'u_ex260901.log.json'),
+      JSON.stringify(sepCache)
+    );
+
+    // Run merge with only September log first
+    await mergeDailyCaches(['u_ex260901.log'], tmpCacheDir, tmpDataDir);
+    const dictsAfterSep = JSON.parse(
+      fs.readFileSync(path.join(tmpDataDir, 'dictionaries.json'), 'utf8')
+    ) as DictionariesPayload;
+
+    assert.strictEqual(dictsAfterSep.services[0].label, 'Environment/Fire_Severity_Zones (MapServer)');
+    assert.strictEqual(dictsAfterSep.services[1].label, 'Water/Groundwater_Basins (FeatureServer)');
+    assert.strictEqual(
+      dictsAfterSep.uris[0].stem,
+      '/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query'
+    );
+    assert.strictEqual(dictsAfterSep.userAgents[0].raw, 'Trove/1.0');
+    assert.strictEqual(dictsAfterSep.referers[0].raw, 'https://maps.conservation.ca.gov/fire/');
+
+    // Now prepend an OLDER historical log file (u_ex260801.log) that comes FIRST alphabetically!
+    // It introduces brand-new Services, URIs, User-Agents, and Referers as well as overlapping ones.
+    const augCache: DailyCachePayload = {
+      version: 1,
+      fileName: 'u_ex260801.log',
+      fileSize: 2048,
+      mtimeMs: 900,
+      totalLines: 75,
+      hours: ['2026-08-01T00:00:00Z'],
+      uris: [
+        '/arcgis/rest/services/Legacy/August_Historical_Parcel_Service/MapServer/export',
+        '/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query',
+      ],
+      userAgents: ['LegacyBot/0.9', 'Trove/1.0'],
+      referers: ['https://august-portal.ca.gov/', 'https://maps.conservation.ca.gov/fire/'],
+      tuples: [
+        { h: 0, u: 0, a: 0, r: 0, s: 200, c: 45, b: 90000, t: 900 },
+        { h: 0, u: 1, a: 1, r: 1, s: 200, c: 30, b: 15000, t: 500 },
+      ],
+    };
+    fs.writeFileSync(
+      path.join(tmpCacheDir, 'u_ex260801.log.json'),
+      JSON.stringify(augCache)
+    );
+
+    // Merge with ['u_ex260801.log', 'u_ex260901.log'] (older file first!)
+    await mergeDailyCaches(
+      ['u_ex260801.log', 'u_ex260901.log'],
+      tmpCacheDir,
+      tmpDataDir
+    );
+    const dictsAfterAugPrepended = JSON.parse(
+      fs.readFileSync(path.join(tmpDataDir, 'dictionaries.json'), 'utf8')
+    ) as DictionariesPayload;
+
+    // Verify 100% of September IDs (0..N-1) are UNCHANGED even though u_ex260801.log was processed first!
+    assert.strictEqual(
+      dictsAfterAugPrepended.services[0].label,
+      'Environment/Fire_Severity_Zones (MapServer)',
+      'Service ID 0 must not shift when an older log file is prepended'
+    );
+    assert.strictEqual(
+      dictsAfterAugPrepended.services[1].label,
+      'Water/Groundwater_Basins (FeatureServer)',
+      'Service ID 1 must not shift when an older log file is prepended'
+    );
+    assert.strictEqual(
+      dictsAfterAugPrepended.services[2].label,
+      'Legacy/August_Historical_Parcel_Service (MapServer)',
+      'Newly discovered service from older log file must be appended at ID 2'
+    );
+
+    assert.strictEqual(
+      dictsAfterAugPrepended.uris[0].stem,
+      '/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query',
+      'URI ID 0 must not shift when an older log file is prepended'
+    );
+    assert.strictEqual(
+      dictsAfterAugPrepended.uris[1].stem,
+      '/arcgis/rest/services/Water/Groundwater_Basins/FeatureServer/0/query',
+      'URI ID 1 must not shift when an older log file is prepended'
+    );
+    assert.strictEqual(
+      dictsAfterAugPrepended.uris[2].stem,
+      '/arcgis/rest/services/Legacy/August_Historical_Parcel_Service/MapServer/export',
+      'Newly discovered URI from older log file must be appended at ID 2'
+    );
+
+    assert.strictEqual(dictsAfterAugPrepended.userAgents[0].raw, 'Trove/1.0');
+    assert.strictEqual(dictsAfterAugPrepended.userAgents[1].raw, 'ArcGISPro/3.2');
+    assert.strictEqual(dictsAfterAugPrepended.userAgents[2].raw, 'LegacyBot/0.9');
+
+    assert.strictEqual(
+      dictsAfterAugPrepended.referers[0].raw,
+      'https://maps.conservation.ca.gov/fire/'
+    );
+    assert.strictEqual(
+      dictsAfterAugPrepended.referers[1].raw,
+      'https://august-portal.ca.gov/'
+    );
+
+    // Verify CubeQueryEngine over the merged August+September cube returns exact counts by original IDs
+    const mergedCubeBuf = fs.readFileSync(path.join(tmpDataDir, 'cube.bin'));
+    const mergedCubeAb = mergedCubeBuf.buffer.slice(
+      mergedCubeBuf.byteOffset,
+      mergedCubeBuf.byteOffset + mergedCubeBuf.byteLength
+    );
+    const mergedEngine = new CubeQueryEngine(dictsAfterAugPrepended, mergedCubeAb);
+    const fireServiceRes = mergedEngine.executeQuery({
+      startHourIdx: 0,
+      endHourIdx: dictsAfterAugPrepended.hours.length - 1,
+      excludeHealthChecks: false,
+      uriMode: 'service',
+      uaMode: 'category',
+      refererDepth: 3,
+      selectedServiceIds: [0], // Original Service ID 0!
+      selectedUriIds: [],
+      selectedUaCategories: [],
+      selectedUaIds: [],
+      selectedRefererKeys: [],
+      selectedStatuses: [],
+    });
+    assert.strictEqual(
+      fireServiceRes.totalRequests,
+      60,
+      'Service ID 0 (Fire_Severity_Zones) must aggregate 30 requests from Sep + 30 requests from Aug = 60'
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 3. Verify Client-Side Canonical Key Reconciliation (`RewriteRuleStore.reconcileWithDictionaries`)
+  const memMap = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => memMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      memMap.set(k, v);
+    },
+  };
+
+  // Seed storage with a rule group whose numeric IDs (99999, 88888, 77777, old_tag_id) are stale/shifted
+  const realService = dicts.services[0];
+  const realUri = dicts.uris[0];
+  const realUa = dicts.userAgents[0];
+
+  const stalePayload = {
+    version: 1,
+    activeGroupId: 'grp_stale',
+    groups: [
+      {
+        id: 'grp_stale',
+        name: 'Cross-Env Rule Group',
+        enabled: true,
+        refererHeaderMode: 'both',
+        allowEmptyReferer: false,
+        exemptOptionsRequests: true,
+        exemptHealthChecks: false,
+        services: [
+          {
+            serviceId: 99999,
+            label: realService.label,
+            folder: realService.folder,
+            serviceName: realService.serviceName,
+            serviceType: realService.serviceType,
+            decision: 'block',
+          },
+        ],
+        uris: [
+          {
+            uriId: 88888,
+            stem: realUri.stem,
+            decision: 'allow',
+          },
+        ],
+        userAgents: [
+          {
+            key: 'ua:77777',
+            kind: 'raw',
+            uaId: 77777,
+            label: realUa.display,
+            raw: realUa.raw,
+            decision: 'block',
+          },
+        ],
+        referers: [],
+        refererTags: [
+          {
+            tagId: 'tag_old_deleted_id',
+            tagName: 'Partner Agencies',
+            decision: 'allow',
+          },
+        ],
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+  };
+  mockStorage.setItem(RULE_STORAGE_KEY, JSON.stringify(stalePayload));
+
+  const ruleStore = new RewriteRuleStore(mockStorage);
+
+  // Even BEFORE reconcileWithDictionaries is called, getServiceDecision / getUriDecision / getUserAgentDecision
+  // must match by canonical string fallback!
+  assert.strictEqual(
+    ruleStore.getServiceDecision(realService.id, 'grp_stale', realService.label),
+    'block',
+    'getServiceDecision must match by canonical service label even when numeric serviceId differs'
+  );
+  assert.strictEqual(
+    ruleStore.getUriDecision(realUri.id, 'grp_stale', realUri.stem),
+    'allow',
+    'getUriDecision must match by canonical URI stem even when numeric uriId differs'
+  );
+  assert.strictEqual(
+    ruleStore.getUserAgentDecision(`ua:${realUa.id}`, 'grp_stale', realUa.raw),
+    'block',
+    'getUserAgentDecision must match by canonical UA string even when numeric uaId differs'
+  );
+
+  // Now run reconcileWithDictionaries and verify all numeric IDs are healed in place
+  const reconResult = ruleStore.reconcileWithDictionaries({
+    services: dicts.services,
+    uris: dicts.uris,
+    userAgents: dicts.userAgents,
+    refererTags: [{ id: 'tag_new_partner_id', name: 'Partner Agencies' }],
+  });
+  assert.strictEqual(reconResult.updatedServices, 1);
+  assert.strictEqual(reconResult.updatedUris, 1);
+  assert.strictEqual(reconResult.updatedUserAgents, 1);
+  assert.strictEqual(reconResult.updatedRefererTags, 1);
+
+  const healedGroup = ruleStore.getActiveGroup();
+  assert.strictEqual(healedGroup.services[0].serviceId, realService.id);
+  assert.strictEqual(healedGroup.uris[0].uriId, realUri.id);
+  assert.strictEqual(healedGroup.userAgents[0].uaId, realUa.id);
+  assert.strictEqual(healedGroup.userAgents[0].key, `ua:${realUa.id}`);
+  assert.strictEqual(healedGroup.refererTags[0].tagId, 'tag_new_partner_id');
+
+  // 4. Verify Non-Destructive localStorage Backup on Corrupted Payload for both Stores
+  const corruptMap = new Map<string, string>();
+  const corruptStorage = {
+    getItem: (k: string) => corruptMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      corruptMap.set(k, v);
+    },
+  };
+
+  corruptStorage.setItem(TAG_STORAGE_KEY, '{corrupted_json_payload');
+  corruptStorage.setItem(RULE_STORAGE_KEY, '{corrupted_rules_payload');
+
+  const recoveredTagStore = new RefererTagStore(corruptStorage);
+  const recoveredRuleStore = new RewriteRuleStore(corruptStorage);
+
+  assert.strictEqual(
+    corruptStorage.getItem(TAG_STORAGE_BACKUP_KEY),
+    '{corrupted_json_payload',
+    'RefererTagStore must preserve unparseable localStorage payload in TAG_STORAGE_BACKUP_KEY'
+  );
+  assert.strictEqual(
+    corruptStorage.getItem(RULE_STORAGE_BACKUP_KEY),
+    '{corrupted_rules_payload',
+    'RewriteRuleStore must preserve unparseable localStorage payload in RULE_STORAGE_BACKUP_KEY'
+  );
+  assert.strictEqual(recoveredTagStore.getTags().length, 0);
+  assert.strictEqual(recoveredRuleStore.getGroups().length, 1);
+
+  // Verify RefererTagStore v1 array compatibility and v2 exportJson / importJson round-trip
+  corruptStorage.setItem(
+    TAG_STORAGE_KEY,
+    JSON.stringify([
+      {
+        id: 'tag_v1',
+        name: 'Legacy V1 Array Tag',
+        color: '#38bdf8',
+        items: [{ key: 'conservation.ca.gov', depthAtTagging: 3, addedAt: '2026-12-01T00:00:00Z' }],
+      },
+    ])
+  );
+  recoveredTagStore.loadFromStorage();
+  assert.strictEqual(recoveredTagStore.getTags().length, 1);
+  assert.strictEqual(recoveredTagStore.getTags()[0].name, 'Legacy V1 Array Tag');
+  const exportedTagsJson = recoveredTagStore.exportJson();
+  assert.ok(exportedTagsJson.includes('"version": 2'));
+  const importedCount = recoveredTagStore.importJson(exportedTagsJson);
+  assert.strictEqual(importedCount, 1);
+
+  // Verify real data/cache/id-registry.json exists or can be loaded/seeded cleanly
+  const realCacheDir = path.join(projectRoot, 'data', 'cache');
+  const realDataDir = path.join(projectRoot, 'data');
+  const realRegistry = loadOrSeedIdRegistry(realCacheDir, realDataDir);
+  assert.strictEqual(realRegistry.services.length, dicts.services.length);
+  assert.strictEqual(realRegistry.uris.length, dicts.uris.length);
+  assert.strictEqual(realRegistry.userAgents.length, dicts.userAgents.length);
+  assert.strictEqual(realRegistry.referers.length, dicts.referers.length);
+}
+
 async function main(): Promise<void> {
   const t0 = Date.now();
   const projectRoot = process.cwd();
@@ -1181,6 +1613,7 @@ async function main(): Promise<void> {
   runRuleBuilderTests();
   runTimezoneAndUrlHashTests();
   const dicts = runCubeIntegrationTests(projectRoot);
+  await runPersistentIdAndReconciliationTests(projectRoot, dicts);
   await runServerEndToEndTests(projectRoot, dicts);
 
   const elapsed = ((Date.now() - t0) / 1000).toFixed(2);

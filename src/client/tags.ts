@@ -12,6 +12,14 @@ import {
 export const TAG_STORAGE_KEY = 'iis_log_viewer_referer_tags_v1';
 
 /**
+ * Backup localStorage key where raw payload is preserved if `TAG_STORAGE_KEY`
+ * ever fails JSON parsing or contains an unrecognized schema during an upgrade.
+ */
+export const TAG_STORAGE_BACKUP_KEY = 'iis_log_viewer_referer_tags_v1_backup';
+
+export const TAG_STORAGE_SCHEMA_VERSION = 2;
+
+/**
  * Preset dark-UI-friendly color palette for Referer tags.
  */
 export const TAG_COLOR_PALETTE: readonly string[] = [
@@ -285,6 +293,31 @@ export class RefererTagStore {
     }
   }
 
+  private static sanitizeTag(t: Partial<RefererTag>, idx: number): RefererTag {
+    return {
+      ...t,
+      id: String(t.id || `tag_${Date.now()}_${idx}`),
+      name: String(t.name || '').trim() || `Tag ${idx + 1}`,
+      color:
+        typeof t.color === 'string' && t.color.startsWith('#')
+          ? t.color
+          : TAG_COLOR_PALETTE[idx % TAG_COLOR_PALETTE.length],
+      items: Array.isArray(t.items)
+        ? t.items
+            .filter(
+              (it: Partial<TaggedRefererItem>) =>
+                it && typeof it.key === 'string' && it.key.trim().length > 0
+            )
+            .map((it: Partial<TaggedRefererItem>) => ({
+              ...it,
+              key: String(it.key).trim(),
+              depthAtTagging: typeof it.depthAtTagging === 'number' ? it.depthAtTagging : 3,
+              addedAt: typeof it.addedAt === 'string' ? it.addedAt : new Date().toISOString(),
+            }))
+        : [],
+    };
+  }
+
   public loadFromStorage(): void {
     const raw = this.storage.getItem(TAG_STORAGE_KEY);
     if (!raw) {
@@ -293,36 +326,64 @@ export class RefererTagStore {
     }
     try {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        this.tags = parsed
+      const rawTags: Partial<RefererTag>[] | null = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray(parsed.tags)
+          ? parsed.tags
+          : null;
+
+      if (rawTags) {
+        this.tags = rawTags
           .filter((t) => t && typeof t.id === 'string' && typeof t.name === 'string')
-          .map((t, idx) => ({
-            id: String(t.id),
-            name: String(t.name).trim() || `Tag ${idx + 1}`,
-            color:
-              typeof t.color === 'string' && t.color.startsWith('#')
-                ? t.color
-                : TAG_COLOR_PALETTE[idx % TAG_COLOR_PALETTE.length],
-            items: Array.isArray(t.items)
-              ? t.items
-                  .filter((it: Partial<TaggedRefererItem>) => it && typeof it.key === 'string' && it.key.trim().length > 0)
-                  .map((it: Partial<TaggedRefererItem>) => ({
-                    key: String(it.key).trim(),
-                    depthAtTagging: typeof it.depthAtTagging === 'number' ? it.depthAtTagging : 3,
-                    addedAt: typeof it.addedAt === 'string' ? it.addedAt : new Date().toISOString(),
-                  }))
-              : [],
-          }));
+          .map((t, idx) => RefererTagStore.sanitizeTag(t, idx));
       } else {
+        this.storage.setItem(TAG_STORAGE_BACKUP_KEY, raw);
         this.tags = [];
       }
     } catch {
+      this.storage.setItem(TAG_STORAGE_BACKUP_KEY, raw);
       this.tags = [];
     }
   }
 
   public saveToStorage(): void {
-    this.storage.setItem(TAG_STORAGE_KEY, JSON.stringify(this.tags));
+    const payload = {
+      version: TAG_STORAGE_SCHEMA_VERSION,
+      tags: this.tags,
+    };
+    this.storage.setItem(TAG_STORAGE_KEY, JSON.stringify(payload));
+  }
+
+  public exportJson(): string {
+    return JSON.stringify(
+      {
+        version: TAG_STORAGE_SCHEMA_VERSION,
+        tags: this.tags,
+      },
+      null,
+      2
+    );
+  }
+
+  public importJson(jsonString: string): number {
+    const parsed = JSON.parse(jsonString);
+    const rawTags = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray(parsed.tags)
+        ? parsed.tags
+        : [];
+    if (rawTags.length === 0) {
+      throw new Error('No valid referer tags found in JSON.');
+    }
+    const sanitized = rawTags
+      .filter((t: Partial<RefererTag>) => t && typeof t.id === 'string' && typeof t.name === 'string')
+      .map((t: Partial<RefererTag>, idx: number) => RefererTagStore.sanitizeTag(t, idx));
+    if (sanitized.length === 0) {
+      throw new Error('No valid referer tags found in JSON.');
+    }
+    this.tags = sanitized;
+    this.notifyChange();
+    return sanitized.length;
   }
 
   public getTags(): RefererTag[] {

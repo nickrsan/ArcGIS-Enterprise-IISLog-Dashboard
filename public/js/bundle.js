@@ -1,5 +1,5 @@
 (function() {
-  window.__INLINE_WORKER_SOURCE__ = "var exports = {};\n\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.CubeQueryEngine = void 0;\nexports.doesRefererKeyMatchTarget = doesRefererKeyMatchTarget;\nexports.sliceRefererAtDepth = sliceRefererAtDepth;\nconst CUBE_MAGIC = 0x49495343;\nconst CUBE_HEADER_BYTES = 16;\nconst UA_CATEGORY_LABELS = {\n    browser: 'Typical Browser',\n    gis: 'GIS Client',\n    monitoring: 'Monitoring / Health Check',\n    bot_script: 'Bots / Scripts',\n};\nconst ALL_UA_CATEGORIES = ['browser', 'gis', 'bot_script', 'monitoring'];\nclass CubeQueryEngine {\n    constructor(dicts, cubeBuffer) {\n        // Precomputed referer depth mapping caches\n        // depthKey -> { groupLabels: string[], refererIdToGroupId: Uint32Array }\n        this.refererDepthCache = new Map();\n        // Precomputed referer target mask cache: normalizedTargetKey -> Uint8Array[referers.length]\n        this.refererTargetMaskCache = new Map();\n        // Precomputed timezone calendar lookup cache: timeZone -> { hourOfDay, dayOfWeek, hourLabels, dayKeys }\n        this.timeZoneLookupCache = new Map();\n        this.dicts = dicts;\n        const header = new DataView(cubeBuffer, 0, CUBE_HEADER_BYTES);\n        const magic = header.getUint32(0, true);\n        if (magic !== CUBE_MAGIC) {\n            throw new Error(`Invalid cube.bin magic header: 0x${magic.toString(16)}`);\n        }\n        const rowCount = header.getUint32(8, true);\n        this.rowCount = rowCount;\n        let offset = CUBE_HEADER_BYTES;\n        this.colTotalBytes = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colTotalTime = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colUriId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colUaId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colRefererId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colCount = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colHourIdx = new Uint16Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 2;\n        this.colStatusIdx = new Uint8Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 1;\n        this.colFlags = new Uint8Array(cubeBuffer, offset, rowCount);\n        // Precompute uriId -> serviceId\n        this.uriToServiceId = new Uint32Array(dicts.uris.length);\n        for (let i = 0; i < dicts.uris.length; i++) {\n            this.uriToServiceId[i] = dicts.uris[i].serviceId;\n        }\n        // Precompute uaId -> categoryIdx (0: browser, 1: gis, 2: bot_script, 3: monitoring)\n        this.uaToCategoryIdx = new Uint8Array(dicts.userAgents.length);\n        for (let i = 0; i < dicts.userAgents.length; i++) {\n            const cat = dicts.userAgents[i].category;\n            this.uaToCategoryIdx[i] =\n                cat === 'browser' ? 0 : cat === 'gis' ? 1 : cat === 'bot_script' ? 2 : 3;\n        }\n        // Precompute hour-of-day (0..23) and day-of-week (0..6) for each hourIdx\n        this.hourOfDayByHourIdx = new Uint8Array(dicts.hours.length);\n        this.dayOfWeekByHourIdx = new Uint8Array(dicts.hours.length);\n        for (let i = 0; i < dicts.hours.length; i++) {\n            const dt = new Date(dicts.hours[i]);\n            this.hourOfDayByHourIdx[i] = dt.getUTCHours();\n            this.dayOfWeekByHourIdx[i] = dt.getUTCDay();\n        }\n        this.serviceCounts = new Float64Array(dicts.services.length);\n        this.serviceBytes = new Float64Array(dicts.services.length);\n        this.serviceTimes = new Float64Array(dicts.services.length);\n        this.uriCounts = new Float64Array(dicts.uris.length);\n        this.uriBytes = new Float64Array(dicts.uris.length);\n        this.uriTimes = new Float64Array(dicts.uris.length);\n        this.uaCounts = new Float64Array(dicts.userAgents.length);\n        this.uaBytes = new Float64Array(dicts.userAgents.length);\n        this.uaTimes = new Float64Array(dicts.userAgents.length);\n        this.refererCounts = new Float64Array(dicts.referers.length);\n        this.refererBytes = new Float64Array(dicts.referers.length);\n        this.refererTimes = new Float64Array(dicts.referers.length);\n    }\n    getRefererTargetMask(targetKey) {\n        const norm = normalizeRefererKeyWorker(targetKey);\n        const cached = this.refererTargetMaskCache.get(norm);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const mask = new Uint8Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            if (doesRefererKeyMatchTarget(entry.host, norm) ||\n                (entry.raw !== '-' && doesRefererKeyMatchTarget(entry.raw, norm))) {\n                mask[i] = 1;\n            }\n        }\n        this.refererTargetMaskCache.set(norm, mask);\n        return mask;\n    }\n    getRefererDepthMapping(depth) {\n        const cached = this.refererDepthCache.get(depth);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const groupLabels = [];\n        const labelToId = new Map();\n        const refererIdToGroupId = new Uint32Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            const key = sliceRefererAtDepth(entry, depth);\n            let gId = labelToId.get(key);\n            if (gId === undefined) {\n                gId = groupLabels.length;\n                groupLabels.push(key);\n                labelToId.set(key, gId);\n            }\n            refererIdToGroupId[i] = gId;\n        }\n        const built = { groupLabels, refererIdToGroupId };\n        this.refererDepthCache.set(depth, built);\n        return built;\n    }\n    /**\n     * Returns a cached lookup table mapping each `hourIdx` in `dicts.hours` to its\n     * hour-of-day (0..23), day-of-week (0=Sun..6=Sat), formatted hourly label, and\n     * `YYYY-MM-DD` date key in the requested IANA `timeZone` (defaults to 'UTC').\n     */\n    getTimeZoneLookup(requestedTz) {\n        const cleanTz = (requestedTz || 'UTC').trim() || 'UTC';\n        const isUtc = cleanTz.toUpperCase() === 'UTC';\n        const cacheKey = isUtc ? 'UTC' : cleanTz;\n        const cached = this.timeZoneLookupCache.get(cacheKey);\n        if (cached)\n            return cached;\n        const numHours = this.dicts.hours.length;\n        if (isUtc) {\n            const dayKeys = new Array(numHours);\n            for (let i = 0; i < numHours; i++) {\n                dayKeys[i] = this.dicts.hours[i].slice(0, 10);\n            }\n            const utcLookup = {\n                hourOfDay: this.hourOfDayByHourIdx,\n                dayOfWeek: this.dayOfWeekByHourIdx,\n                hourLabels: this.dicts.hours,\n                dayKeys,\n            };\n            this.timeZoneLookupCache.set('UTC', utcLookup);\n            return utcLookup;\n        }\n        let formatter;\n        try {\n            formatter = new Intl.DateTimeFormat('en-US', {\n                timeZone: cleanTz,\n                year: 'numeric',\n                month: '2-digit',\n                day: '2-digit',\n                weekday: 'short',\n                hour: '2-digit',\n                minute: '2-digit',\n                timeZoneName: 'short',\n                hourCycle: 'h23',\n            });\n        }\n        catch {\n            return this.getTimeZoneLookup('UTC');\n        }\n        const weekdayMap = {\n            Sun: 0,\n            Mon: 1,\n            Tue: 2,\n            Wed: 3,\n            Thu: 4,\n            Fri: 5,\n            Sat: 6,\n        };\n        const hourOfDay = new Uint8Array(numHours);\n        const dayOfWeek = new Uint8Array(numHours);\n        const hourLabels = new Array(numHours);\n        const dayKeys = new Array(numHours);\n        for (let i = 0; i < numHours; i++) {\n            const dt = new Date(this.dicts.hours[i]);\n            const parts = formatter.formatToParts(dt);\n            let year = '1970';\n            let month = '01';\n            let day = '01';\n            let hourNum = 0;\n            let hourStr = '00';\n            let dow = 0;\n            let tzShort = cleanTz;\n            for (const p of parts) {\n                if (p.type === 'year')\n                    year = p.value;\n                else if (p.type === 'month')\n                    month = p.value.padStart(2, '0');\n                else if (p.type === 'day')\n                    day = p.value.padStart(2, '0');\n                else if (p.type === 'hour') {\n                    hourNum = Number(p.value) % 24;\n                    hourStr = String(hourNum).padStart(2, '0');\n                }\n                else if (p.type === 'weekday') {\n                    dow = weekdayMap[p.value] ?? dt.getUTCDay();\n                }\n                else if (p.type === 'timeZoneName') {\n                    tzShort = p.value;\n                }\n            }\n            hourOfDay[i] = hourNum;\n            dayOfWeek[i] = dow;\n            const dayKey = `${year}-${month}-${day}`;\n            dayKeys[i] = dayKey;\n            hourLabels[i] = `${dayKey} ${hourStr}:00 ${tzShort}`;\n        }\n        const builtLookup = { hourOfDay, dayOfWeek, hourLabels, dayKeys };\n        this.timeZoneLookupCache.set(cacheKey, builtLookup);\n        return builtLookup;\n    }\n    executeQuery(filter, topNLimit = 150, uriSearch = '', uaSearch = '', refererSearch = '') {\n        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        const numHours = this.dicts.hours.length;\n        const startHour = Math.max(0, Math.min(filter.startHourIdx ?? 0, numHours - 1));\n        const endHour = Math.max(startHour, Math.min(filter.endHourIdx ?? numHours - 1, numHours - 1));\n        const excludeHealth = Boolean(filter.excludeHealthChecks);\n        // Build fastUint8 lookup masks for each facet dimension\n        const hasServiceFilter = filter.selectedServiceIds && filter.selectedServiceIds.length > 0;\n        const hasUriFilter = filter.selectedUriIds && filter.selectedUriIds.length > 0;\n        let uriAllowedMask = null;\n        if (hasServiceFilter || hasUriFilter) {\n            uriAllowedMask = new Uint8Array(this.dicts.uris.length);\n            const serviceSet = hasServiceFilter ? new Set(filter.selectedServiceIds) : null;\n            const uriSet = hasUriFilter ? new Set(filter.selectedUriIds) : null;\n            for (let i = 0; i < this.dicts.uris.length; i++) {\n                const sMatch = serviceSet ? serviceSet.has(this.uriToServiceId[i]) : true;\n                const uMatch = uriSet ? uriSet.has(i) : true;\n                if (sMatch && uMatch) {\n                    uriAllowedMask[i] = 1;\n                }\n            }\n        }\n        const hasUaCatFilter = filter.selectedUaCategories && filter.selectedUaCategories.length > 0;\n        const hasUaIdFilter = filter.selectedUaIds && filter.selectedUaIds.length > 0;\n        let uaAllowedMask = null;\n        if (hasUaCatFilter || hasUaIdFilter) {\n            uaAllowedMask = new Uint8Array(this.dicts.userAgents.length);\n            const catSet = hasUaCatFilter ? new Set(filter.selectedUaCategories) : null;\n            const idSet = hasUaIdFilter ? new Set(filter.selectedUaIds) : null;\n            for (let i = 0; i < this.dicts.userAgents.length; i++) {\n                const cMatch = catSet ? catSet.has(this.dicts.userAgents[i].category) : true;\n                const iMatch = idSet ? idSet.has(i) : true;\n                if (cMatch && iMatch) {\n                    uaAllowedMask[i] = 1;\n                }\n            }\n        }\n        const refMapping = this.getRefererDepthMapping(filter.refererDepth);\n        const refIdToGroup = refMapping.refererIdToGroupId;\n        const numRefGroups = refMapping.groupLabels.length;\n        const hasRefFilter = filter.selectedRefererKeys && filter.selectedRefererKeys.length > 0;\n        const hasTagIdFilter = filter.selectedTagIds && filter.selectedTagIds.length > 0;\n        const tagFilterKeys = filter.tagFilterKeys || [];\n        let refIdAllowedMask = null;\n        if (hasRefFilter || hasTagIdFilter) {\n            const numReferers = this.dicts.referers.length;\n            let selectedRefMask = null;\n            if (hasRefFilter) {\n                selectedRefMask = new Uint8Array(numReferers);\n                for (const key of filter.selectedRefererKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedRefMask[r] = 1;\n                    }\n                }\n            }\n            let selectedTagMask = null;\n            if (hasTagIdFilter) {\n                selectedTagMask = new Uint8Array(numReferers);\n                for (const key of tagFilterKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedTagMask[r] = 1;\n                    }\n                }\n            }\n            if (selectedRefMask && selectedTagMask) {\n                refIdAllowedMask = new Uint8Array(numReferers);\n                for (let r = 0; r < numReferers; r++) {\n                    if (selectedRefMask[r] === 1 && selectedTagMask[r] === 1) {\n                        refIdAllowedMask[r] = 1;\n                    }\n                }\n            }\n            else {\n                refIdAllowedMask = selectedRefMask || selectedTagMask;\n            }\n        }\n        const hasStatusFilter = filter.selectedStatuses && filter.selectedStatuses.length > 0;\n        let statusIdxAllowedMask = null;\n        if (hasStatusFilter) {\n            statusIdxAllowedMask = new Uint8Array(this.dicts.statuses.length);\n            const stSet = new Set(filter.selectedStatuses);\n            for (let s = 0; s < this.dicts.statuses.length; s++) {\n                const code = this.dicts.statuses[s];\n                const cls = Math.floor(code / 100);\n                if (stSet.has(code) || stSet.has(cls)) {\n                    statusIdxAllowedMask[s] = 1;\n                }\n            }\n        }\n        // Reset accumulation buffers\n        const useServiceRollup = filter.uriMode === 'service';\n        if (useServiceRollup) {\n            this.serviceCounts.fill(0);\n            this.serviceBytes.fill(0);\n            this.serviceTimes.fill(0);\n        }\n        else {\n            this.uriCounts.fill(0);\n            this.uriBytes.fill(0);\n            this.uriTimes.fill(0);\n        }\n        this.uaCounts.fill(0);\n        this.uaBytes.fill(0);\n        this.uaTimes.fill(0);\n        const hasTaggedKeys = filter.taggedRefererKeys && filter.taggedRefererKeys.length > 0;\n        if (hasTaggedKeys) {\n            this.refererCounts.fill(0);\n            this.refererBytes.fill(0);\n            this.refererTimes.fill(0);\n        }\n        const refGroupCounts = new Float64Array(numRefGroups);\n        const refGroupBytes = new Float64Array(numRefGroups);\n        const refGroupTimes = new Float64Array(numRefGroups);\n        const hourCounts = new Float64Array(numHours);\n        const hourBytes = new Float64Array(numHours);\n        const hourTimes = new Float64Array(numHours);\n        const hourOfDayHistogram = new Float64Array(24);\n        const dayOfWeekHistogram = new Float64Array(7);\n        const statusCounts = new Float64Array(this.dicts.statuses.length);\n        const statusBytes = new Float64Array(this.dicts.statuses.length);\n        let totalRequests = 0;\n        let totalBytes = 0;\n        let totalTimeMs = 0;\n        let matchedTuples = 0;\n        // Binary search for starting tuple row since colHourIdx is sorted ascending\n        const colHourIdx = this.colHourIdx;\n        const rowCount = this.rowCount;\n        let lo = 0;\n        let hi = rowCount - 1;\n        let startRow = 0;\n        while (lo <= hi) {\n            const mid = (lo + hi) >>> 1;\n            if (colHourIdx[mid] < startHour) {\n                lo = mid + 1;\n            }\n            else {\n                startRow = mid;\n                hi = mid - 1;\n            }\n        }\n        const colFlags = this.colFlags;\n        const colStatusIdx = this.colStatusIdx;\n        const colUriId = this.colUriId;\n        const colUaId = this.colUaId;\n        const colRefererId = this.colRefererId;\n        const colCount = this.colCount;\n        const colTotalBytes = this.colTotalBytes;\n        const colTotalTime = this.colTotalTime;\n        const uriToServiceId = this.uriToServiceId;\n        const tzLookup = this.getTimeZoneLookup(filter.displayTimeZone);\n        const hourOfDayByHourIdx = tzLookup.hourOfDay;\n        const dayOfWeekByHourIdx = tzLookup.dayOfWeek;\n        const compiledRules = filter.ruleGroups && filter.ruleGroups.length > 0\n            ? this.compileRuleGroups(filter.ruleGroups, filter.refererTags || [])\n            : [];\n        const hasCompiledRules = compiledRules.length > 0;\n        let simBlockedRequests = 0;\n        let simBlockedBytes = 0;\n        for (let i = startRow; i < rowCount; i++) {\n            const h = colHourIdx[i];\n            if (h > endHour) {\n                break;\n            }\n            if (excludeHealth && (colFlags[i] & 1) !== 0) {\n                continue;\n            }\n            const stIdx = colStatusIdx[i];\n            if (statusIdxAllowedMask !== null && statusIdxAllowedMask[stIdx] === 0) {\n                continue;\n            }\n            const uId = colUriId[i];\n            if (uriAllowedMask !== null && uriAllowedMask[uId] === 0) {\n                continue;\n            }\n            const aId = colUaId[i];\n            if (uaAllowedMask !== null && uaAllowedMask[aId] === 0) {\n                continue;\n            }\n            const rId = colRefererId[i];\n            if (refIdAllowedMask !== null && refIdAllowedMask[rId] === 0) {\n                continue;\n            }\n            const rGroup = refIdToGroup[rId];\n            const c = colCount[i];\n            const b = colTotalBytes[i];\n            const t = colTotalTime[i];\n            matchedTuples++;\n            totalRequests += c;\n            totalBytes += b;\n            totalTimeMs += t;\n            if (hasCompiledRules) {\n                const isHealthTuple = (colFlags[i] & 1) !== 0;\n                for (let gIdx = 0; gIdx < compiledRules.length; gIdx++) {\n                    const cg = compiledRules[gIdx];\n                    if (cg.exemptHealthChecks && isHealthTuple) {\n                        continue;\n                    }\n                    if (cg.unconditionalBlockUriMask !== null && cg.unconditionalBlockUriMask[uId] === 1) {\n                        if (cg.explicitAllowUaOverrideMask === null || cg.explicitAllowUaOverrideMask[aId] === 0) {\n                            cg.matchedScopeRequests += c;\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                    }\n                    if (cg.scopeUriMask === null || cg.scopeUriMask[uId] === 1) {\n                        cg.matchedScopeRequests += c;\n                        if ((cg.blockedUaMask !== null && cg.blockedUaMask[aId] === 1) ||\n                            (cg.blockedRefMask !== null && cg.blockedRefMask[rId] === 1)) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.allowedRefMask !== null && cg.allowedRefMask[rId] === 0) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.allowedUaMask !== null && cg.allowedUaMask[aId] === 0) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.isPureAllowEndpointRule) {\n                            break;\n                        }\n                    }\n                }\n            }\n            hourCounts[h] += c;\n            hourBytes[h] += b;\n            hourTimes[h] += t;\n            hourOfDayHistogram[hourOfDayByHourIdx[h]] += c;\n            dayOfWeekHistogram[dayOfWeekByHourIdx[h]] += c;\n            statusCounts[stIdx] += c;\n            statusBytes[stIdx] += b;\n            if (useServiceRollup) {\n                const sId = uriToServiceId[uId];\n                this.serviceCounts[sId] += c;\n                this.serviceBytes[sId] += b;\n                this.serviceTimes[sId] += t;\n            }\n            else {\n                this.uriCounts[uId] += c;\n                this.uriBytes[uId] += b;\n                this.uriTimes[uId] += t;\n            }\n            this.uaCounts[aId] += c;\n            this.uaBytes[aId] += b;\n            this.uaTimes[aId] += t;\n            refGroupCounts[rGroup] += c;\n            refGroupBytes[rGroup] += b;\n            refGroupTimes[rGroup] += t;\n            if (hasTaggedKeys) {\n                this.refererCounts[rId] += c;\n                this.refererBytes[rId] += b;\n                this.refererTimes[rId] += t;\n            }\n        }\n        // Build Time Series (hourly if <= 14 days / 336 hours, otherwise daily)\n        const spanHours = endHour - startHour + 1;\n        const timeGranularity = spanHours <= 336 ? 'hour' : 'day';\n        const timeSeries = [];\n        if (timeGranularity === 'hour') {\n            for (let h = startHour; h <= endHour; h++) {\n                const c = hourCounts[h];\n                timeSeries.push({\n                    hourIdx: h,\n                    label: tzLookup.hourLabels[h],\n                    count: c,\n                    bytes: hourBytes[h],\n                    avgTimeMs: c > 0 ? hourTimes[h] / c : 0,\n                });\n            }\n        }\n        else {\n            const dayMap = new Map();\n            for (let h = startHour; h <= endHour; h++) {\n                const dayKey = tzLookup.dayKeys[h];\n                let bucket = dayMap.get(dayKey);\n                if (!bucket) {\n                    bucket = { firstHourIdx: h, count: 0, bytes: 0, time: 0 };\n                    dayMap.set(dayKey, bucket);\n                }\n                bucket.count += hourCounts[h];\n                bucket.bytes += hourBytes[h];\n                bucket.time += hourTimes[h];\n            }\n            for (const [dayKey, b] of dayMap.entries()) {\n                timeSeries.push({\n                    hourIdx: b.firstHourIdx,\n                    label: dayKey,\n                    count: b.count,\n                    bytes: b.bytes,\n                    avgTimeMs: b.count > 0 ? b.time / b.count : 0,\n                });\n            }\n        }\n        // Build Status Breakdown\n        const statusBreakdown = [];\n        for (let s = 0; s < this.dicts.statuses.length; s++) {\n            const c = statusCounts[s];\n            if (c > 0) {\n                statusBreakdown.push({\n                    status: this.dicts.statuses[s],\n                    count: c,\n                    bytes: statusBytes[s],\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                });\n            }\n        }\n        statusBreakdown.sort((a, b) => b.count - a.count);\n        // Build URI / Service Facet Rows\n        const uriSearchLower = uriSearch.trim().toLowerCase();\n        const uriRowsAll = [];\n        let totalDistinctUris = 0;\n        if (useServiceRollup) {\n            const selectedSet = new Set(filter.selectedServiceIds);\n            for (let sId = 0; sId < this.dicts.services.length; sId++) {\n                const c = this.serviceCounts[sId];\n                if (c <= 0 && !selectedSet.has(sId))\n                    continue;\n                totalDistinctUris++;\n                const srv = this.dicts.services[sId];\n                if (uriSearchLower && !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: sId,\n                    label: srv.label,\n                    sublabel: srv.serviceType,\n                    category: srv.folder || srv.serviceType,\n                    count: c,\n                    bytes: this.serviceBytes[sId],\n                    totalTimeMs: this.serviceTimes[sId],\n                    avgTimeMs: c > 0 ? this.serviceTimes[sId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(sId),\n                });\n            }\n        }\n        else {\n            const selectedSet = new Set(filter.selectedUriIds);\n            for (let uId = 0; uId < this.dicts.uris.length; uId++) {\n                const c = this.uriCounts[uId];\n                if (c <= 0 && !selectedSet.has(uId))\n                    continue;\n                totalDistinctUris++;\n                const u = this.dicts.uris[uId];\n                const srv = this.dicts.services[u.serviceId];\n                if (uriSearchLower &&\n                    !u.stem.toLowerCase().includes(uriSearchLower) &&\n                    !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: uId,\n                    label: u.stem,\n                    sublabel: `${srv.label} • ${u.operation}`,\n                    category: u.operation,\n                    count: c,\n                    bytes: this.uriBytes[uId],\n                    totalTimeMs: this.uriTimes[uId],\n                    avgTimeMs: c > 0 ? this.uriTimes[uId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(uId),\n                });\n            }\n        }\n        uriRowsAll.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const uriRows = uriRowsAll.slice(0, topNLimit);\n        // Build User-Agent Facet Rows\n        const uaSearchLower = uaSearch.trim().toLowerCase();\n        const uaRows = [];\n        let totalDistinctUas = 0;\n        const selectedUaIdSet = new Set(filter.selectedUaIds);\n        const selectedUaCatSet = new Set(filter.selectedUaCategories);\n        for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n            if (this.uaCounts[aId] > 0)\n                totalDistinctUas++;\n        }\n        if (filter.uaMode === 'category') {\n            const catGroups = new Map();\n            for (const cat of ALL_UA_CATEGORIES) {\n                catGroups.set(cat, { count: 0, bytes: 0, time: 0, children: [] });\n            }\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower) &&\n                    !UA_CATEGORY_LABELS[ua.category].toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                const grp = catGroups.get(ua.category);\n                grp.count += c;\n                grp.bytes += this.uaBytes[aId];\n                grp.time += this.uaTimes[aId];\n                grp.children.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: ua.family,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            for (const cat of ALL_UA_CATEGORIES) {\n                const grp = catGroups.get(cat);\n                const isCatSelected = selectedUaCatSet.has(cat);\n                if (grp.count <= 0 && !isCatSelected && grp.children.length === 0)\n                    continue;\n                grp.children.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n                const totalChildrenCount = grp.children.length;\n                const topChildren = grp.children.slice(0, 50);\n                uaRows.push({\n                    key: cat,\n                    label: UA_CATEGORY_LABELS[cat],\n                    sublabel: `${totalChildrenCount.toLocaleString()} distinct strings`,\n                    category: cat,\n                    count: grp.count,\n                    bytes: grp.bytes,\n                    totalTimeMs: grp.time,\n                    avgTimeMs: grp.count > 0 ? grp.time / grp.count : 0,\n                    percent: totalRequests > 0 ? (grp.count / totalRequests) * 100 : 0,\n                    isSelected: isCatSelected,\n                    children: topChildren,\n                });\n            }\n            uaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        }\n        else {\n            const allRawUaRows = [];\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                allRawUaRows.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: `${UA_CATEGORY_LABELS[ua.category]} • ${ua.family}`,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            allRawUaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n            uaRows.push(...allRawUaRows.slice(0, topNLimit));\n        }\n        // Build Referer Facet Rows at active depth\n        const refSearchLower = refererSearch.trim().toLowerCase();\n        const selectedRefSet = new Set(filter.selectedRefererKeys);\n        const allRefRows = [];\n        let totalDistinctReferers = 0;\n        for (let gId = 0; gId < numRefGroups; gId++) {\n            const c = refGroupCounts[gId];\n            const label = refMapping.groupLabels[gId];\n            const isSel = selectedRefSet.has(label);\n            if (c <= 0 && !isSel)\n                continue;\n            totalDistinctReferers++;\n            if (refSearchLower && !label.toLowerCase().includes(refSearchLower)) {\n                continue;\n            }\n            allRefRows.push({\n                key: label,\n                label,\n                count: c,\n                bytes: refGroupBytes[gId],\n                totalTimeMs: refGroupTimes[gId],\n                avgTimeMs: c > 0 ? refGroupTimes[gId] / c : 0,\n                percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                isSelected: isSel,\n            });\n        }\n        allRefRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const refererRows = allRefRows.slice(0, topNLimit);\n        // Build exact metrics lookup for tagged referers and their active-depth matches\n        const refererMetricsByKey = {};\n        for (const r of refererRows) {\n            const k = String(r.key);\n            refererMetricsByKey[k] = {\n                key: k,\n                count: r.count,\n                bytes: r.bytes,\n                totalTimeMs: r.totalTimeMs,\n                avgTimeMs: r.avgTimeMs,\n                percent: r.percent,\n            };\n        }\n        if (hasTaggedKeys && filter.taggedRefererKeys) {\n            const numReferers = this.dicts.referers.length;\n            for (const targetKey of filter.taggedRefererKeys) {\n                const mask = this.getRefererTargetMask(targetKey);\n                let c = 0;\n                let b = 0;\n                let t = 0;\n                for (let r = 0; r < numReferers; r++) {\n                    if (mask[r] === 1) {\n                        c += this.refererCounts[r];\n                        b += this.refererBytes[r];\n                        t += this.refererTimes[r];\n                    }\n                }\n                const summary = {\n                    key: targetKey,\n                    count: c,\n                    bytes: b,\n                    totalTimeMs: t,\n                    avgTimeMs: c > 0 ? t / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                };\n                refererMetricsByKey[targetKey] = summary;\n                refererMetricsByKey[normalizeRefererKeyWorker(targetKey)] = summary;\n            }\n            // Also include active-depth group rows that match any tagged referer key even if outside topNLimit\n            const normalizedTargets = filter.taggedRefererKeys.map(normalizeRefererKeyWorker);\n            for (let gId = 0; gId < numRefGroups; gId++) {\n                const c = refGroupCounts[gId];\n                if (c <= 0)\n                    continue;\n                const label = refMapping.groupLabels[gId];\n                if (refererMetricsByKey[label])\n                    continue;\n                for (const targ of normalizedTargets) {\n                    if (doesRefererKeyMatchTarget(label, targ)) {\n                        const b = refGroupBytes[gId];\n                        const t = refGroupTimes[gId];\n                        refererMetricsByKey[label] = {\n                            key: label,\n                            count: c,\n                            bytes: b,\n                            totalTimeMs: t,\n                            avgTimeMs: c > 0 ? t / c : 0,\n                            percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                        };\n                        break;\n                    }\n                }\n            }\n        }\n        let ruleImpact;\n        if (filter.ruleGroups) {\n            const byGroupId = {};\n            for (const g of filter.ruleGroups) {\n                byGroupId[g.id] = {\n                    blockedRequests: 0,\n                    blockedBytes: 0,\n                    matchedScopeRequests: 0,\n                };\n            }\n            for (const cg of compiledRules) {\n                byGroupId[cg.id] = {\n                    blockedRequests: cg.blockedRequests,\n                    blockedBytes: cg.blockedBytes,\n                    matchedScopeRequests: cg.matchedScopeRequests,\n                };\n            }\n            ruleImpact = {\n                totalEvaluatedRequests: totalRequests,\n                totalEvaluatedBytes: totalBytes,\n                blockedRequests: simBlockedRequests,\n                blockedBytes: simBlockedBytes,\n                blockedPercent: totalRequests > 0 ? (simBlockedRequests / totalRequests) * 100 : 0,\n                allowedRequests: Math.max(0, totalRequests - simBlockedRequests),\n                allowedBytes: Math.max(0, totalBytes - simBlockedBytes),\n                byGroupId,\n            };\n        }\n        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        return {\n            totalRequests,\n            totalBytes,\n            totalTimeMs,\n            avgTimeMs: totalRequests > 0 ? totalTimeMs / totalRequests : 0,\n            matchedTuples,\n            queryElapsedMs: Math.round((t1 - t0) * 100) / 100,\n            timeGranularity,\n            timeSeries,\n            hourOfDayHistogram: Array.from(hourOfDayHistogram),\n            dayOfWeekHistogram: Array.from(dayOfWeekHistogram),\n            statusBreakdown,\n            uriRows,\n            uaRows,\n            refererRows,\n            refererMetricsByKey,\n            ruleImpact,\n            totalDistinctUris,\n            totalDistinctUas,\n            totalDistinctReferers,\n        };\n    }\n    /**\n     * Evaluates a set of `RewriteRuleGroup` definitions against the active `FilterState`\n     * and returns the simulated traffic impact (`RuleImpactSummary`).\n     */\n    evaluateRuleGroupsImpact(filter, groups, tags = []) {\n        const res = this.executeQuery({\n            ...filter,\n            ruleGroups: [...groups],\n            refererTags: [...tags],\n        });\n        return (res.ruleImpact || {\n            totalEvaluatedRequests: res.totalRequests,\n            totalEvaluatedBytes: res.totalBytes,\n            blockedRequests: 0,\n            blockedBytes: 0,\n            blockedPercent: 0,\n            allowedRequests: res.totalRequests,\n            allowedBytes: res.totalBytes,\n            byGroupId: {},\n        });\n    }\n    compileRuleGroups(groups, allTags) {\n        const compiled = [];\n        const numUris = this.dicts.uris.length;\n        const numUas = this.dicts.userAgents.length;\n        const numReferers = this.dicts.referers.length;\n        const tagMap = new Map();\n        for (const t of allTags) {\n            tagMap.set(t.id, t);\n        }\n        for (const group of groups) {\n            if (!group.enabled)\n                continue;\n            const totalItems = group.services.length +\n                group.uris.length +\n                group.userAgents.length +\n                group.referers.length +\n                group.refererTags.length;\n            if (totalItems === 0)\n                continue;\n            const allowedServices = group.services.filter((s) => s.decision === 'allow');\n            const blockedServices = group.services.filter((s) => s.decision === 'block');\n            const allowedUris = group.uris.filter((u) => u.decision === 'allow');\n            const blockedUris = group.uris.filter((u) => u.decision === 'block');\n            const allowedUas = group.userAgents.filter((u) => u.decision === 'allow');\n            const blockedUas = group.userAgents.filter((u) => u.decision === 'block');\n            const allowedRefKeys = [];\n            const blockedRefKeys = [];\n            for (const r of group.referers) {\n                if (r.decision === 'allow')\n                    allowedRefKeys.push(r.key);\n                else\n                    blockedRefKeys.push(r.key);\n            }\n            for (const rt of group.refererTags) {\n                const tagObj = tagMap.get(rt.tagId) ||\n                    allTags.find((t) => t.name.toLowerCase() === rt.tagName.toLowerCase());\n                if (!tagObj)\n                    continue;\n                for (const item of tagObj.items) {\n                    if (rt.decision === 'allow')\n                        allowedRefKeys.push(item.key);\n                    else\n                        blockedRefKeys.push(item.key);\n                }\n            }\n            const hasUaOrRefConditions = allowedUas.length > 0 ||\n                blockedUas.length > 0 ||\n                allowedRefKeys.length > 0 ||\n                blockedRefKeys.length > 0;\n            const hasAllowedScope = allowedServices.length > 0 || allowedUris.length > 0;\n            const hasBlockedScope = blockedServices.length > 0 || blockedUris.length > 0;\n            const buildUriMask = (srvList, uriList) => {\n                const mask = new Uint8Array(numUris);\n                const srvSet = new Set(srvList.map((s) => s.serviceId));\n                const uriSet = new Set(uriList.map((u) => u.uriId));\n                for (let u = 0; u < numUris; u++) {\n                    if (uriSet.has(u) || srvSet.has(this.uriToServiceId[u])) {\n                        mask[u] = 1;\n                    }\n                }\n                return mask;\n            };\n            let unconditionalBlockUriMask = null;\n            if (hasBlockedScope && (!hasUaOrRefConditions || hasAllowedScope)) {\n                unconditionalBlockUriMask = buildUriMask(blockedServices, blockedUris);\n            }\n            let scopeUriMask = null;\n            if (hasAllowedScope) {\n                scopeUriMask = buildUriMask(allowedServices, allowedUris);\n            }\n            else if (hasBlockedScope && hasUaOrRefConditions) {\n                scopeUriMask = buildUriMask(blockedServices, blockedUris);\n            }\n            const buildUaMask = (uaList) => {\n                const mask = new Uint8Array(numUas);\n                const catSet = new Set();\n                const idSet = new Set();\n                const labelLowerSet = new Set();\n                for (const item of uaList) {\n                    if (item.kind === 'category' && item.category) {\n                        catSet.add(item.category);\n                    }\n                    else {\n                        if (typeof item.uaId === 'number') {\n                            idSet.add(item.uaId);\n                        }\n                        if (item.label) {\n                            labelLowerSet.add(item.label.trim().toLowerCase());\n                        }\n                    }\n                }\n                for (let a = 0; a < numUas; a++) {\n                    const entry = this.dicts.userAgents[a];\n                    if (idSet.has(a) ||\n                        catSet.has(entry.category) ||\n                        labelLowerSet.has(entry.display.toLowerCase()) ||\n                        labelLowerSet.has(entry.raw.toLowerCase())) {\n                        mask[a] = 1;\n                    }\n                }\n                return mask;\n            };\n            const explicitAllowUaOverrideMask = allowedUas.length > 0 ? buildUaMask(allowedUas) : null;\n            let blockedUaMask = null;\n            if (blockedUas.length > 0) {\n                blockedUaMask = buildUaMask(blockedUas);\n                // Explicit raw UA allow overrides a category block\n                const rawAllowedUas = allowedUas.filter((u) => u.kind === 'raw');\n                if (rawAllowedUas.length > 0) {\n                    const rawAllowMask = buildUaMask(rawAllowedUas);\n                    for (let a = 0; a < numUas; a++) {\n                        if (rawAllowMask[a] === 1) {\n                            blockedUaMask[a] = 0;\n                        }\n                    }\n                }\n            }\n            const allowedUaMask = allowedUas.length > 0 ? explicitAllowUaOverrideMask : null;\n            let allowedRefMask = null;\n            if (allowedRefKeys.length > 0) {\n                allowedRefMask = new Uint8Array(numReferers);\n                for (const k of allowedRefKeys) {\n                    const m = this.getRefererTargetMask(k);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            allowedRefMask[r] = 1;\n                    }\n                }\n                if (group.allowEmptyReferer) {\n                    const directMask = this.getRefererTargetMask('(Direct / None)');\n                    for (let r = 0; r < numReferers; r++) {\n                        if (directMask[r] === 1)\n                            allowedRefMask[r] = 1;\n                    }\n                }\n            }\n            let blockedRefMask = null;\n            if (blockedRefKeys.length > 0) {\n                blockedRefMask = new Uint8Array(numReferers);\n                for (const k of blockedRefKeys) {\n                    const m = this.getRefererTargetMask(k);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            blockedRefMask[r] = 1;\n                    }\n                }\n            }\n            compiled.push({\n                id: group.id,\n                exemptHealthChecks: Boolean(group.exemptHealthChecks),\n                unconditionalBlockUriMask,\n                explicitAllowUaOverrideMask,\n                scopeUriMask,\n                blockedUaMask,\n                allowedUaMask,\n                blockedRefMask,\n                allowedRefMask,\n                isPureAllowEndpointRule: hasAllowedScope && !hasUaOrRefConditions,\n                blockedRequests: 0,\n                blockedBytes: 0,\n                matchedScopeRequests: 0,\n            });\n        }\n        return compiled;\n    }\n}\nexports.CubeQueryEngine = CubeQueryEngine;\nfunction normalizeRefererKeyWorker(value) {\n    const trimmed = (value || '').trim();\n    if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === '(direct / none)') {\n        return '(direct / none)';\n    }\n    return trimmed.toLowerCase();\n}\nfunction extractHostWorker(refererKeyOrUrl) {\n    const norm = normalizeRefererKeyWorker(refererKeyOrUrl);\n    if (norm === '(direct / none)')\n        return norm;\n    let working = norm;\n    const schemeMatch = working.match(/^[a-z][a-z0-9+.-]*:\\/\\/(.*)$/i);\n    if (schemeMatch) {\n        working = schemeMatch[1];\n    }\n    else if (working.startsWith('//')) {\n        working = working.slice(2);\n    }\n    const slashIdx = working.search(/[/?#]/);\n    let hostPort = slashIdx >= 0 ? working.slice(0, slashIdx) : working;\n    const atIdx = hostPort.lastIndexOf('@');\n    if (atIdx >= 0)\n        hostPort = hostPort.slice(atIdx + 1);\n    if (!hostPort.startsWith('[')) {\n        const colonIdx = hostPort.indexOf(':');\n        if (colonIdx >= 0)\n            hostPort = hostPort.slice(0, colonIdx);\n    }\n    hostPort = hostPort.replace(/\\.+$/, '').trim();\n    if (hostPort.startsWith('www.') && hostPort.length > 4) {\n        hostPort = hostPort.slice(4);\n    }\n    return hostPort || '(direct / none)';\n}\nfunction isIpLiteralWorker(host) {\n    return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(host) || host.startsWith('[') || host.includes(':');\n}\nfunction doesRefererKeyMatchTarget(candidate, target) {\n    const candNorm = normalizeRefererKeyWorker(candidate);\n    const targNorm = normalizeRefererKeyWorker(target);\n    if (!candNorm || !targNorm)\n        return false;\n    if (candNorm === targNorm)\n        return true;\n    if (candNorm === '(direct / none)' || targNorm === '(direct / none)')\n        return false;\n    const targetIsFullUrl = targNorm.includes('://') || targNorm.includes('/');\n    if (targetIsFullUrl) {\n        if (candNorm.startsWith(targNorm)) {\n            const nextChar = candNorm.charAt(targNorm.length);\n            if (targNorm.endsWith('/') || nextChar === '/' || nextChar === '?' || nextChar === '#') {\n                return true;\n            }\n        }\n        return false;\n    }\n    const targHost = extractHostWorker(targNorm);\n    const candHost = extractHostWorker(candNorm);\n    if (candHost === targHost)\n        return true;\n    if (!isIpLiteralWorker(targHost) && !isIpLiteralWorker(candHost)) {\n        if (candHost.endsWith('.' + targHost))\n            return true;\n    }\n    return false;\n}\nfunction sliceRefererAtDepth(entry, depth) {\n    if (depth === -1) {\n        return entry.raw === '-' ? '(Direct / None)' : entry.raw;\n    }\n    if (depth === 0 || entry.isIpOrSpecial) {\n        return entry.host;\n    }\n    const count = Math.min(Math.max(1, depth), entry.revLabels.length);\n    const sliced = [];\n    for (let i = count - 1; i >= 0; i--) {\n        sliced.push(entry.revLabels[i]);\n    }\n    return sliced.join('.');\n}\n// Browser Web Worker message loop (active only when running inside a Web Worker)\nconst isBrowserWorker = typeof self !== 'undefined' &&\n    typeof self.postMessage === 'function' &&\n    typeof window === 'undefined';\nif (isBrowserWorker) {\n    let engine = null;\n    const workerSelf = self;\n    workerSelf.onmessage = async (ev) => {\n        const msg = ev.data;\n        if (!msg || typeof msg.type !== 'string')\n            return;\n        try {\n            if (msg.type === 'INIT') {\n                const baseCandidates = ['/data', '../data', './data'];\n                let dicts = null;\n                let cubeBuffer = null;\n                let lastErr = '';\n                for (const base of baseCandidates) {\n                    try {\n                        const [dictRes, cubeRes] = await Promise.all([\n                            fetch(`${base}/dictionaries.json`),\n                            fetch(`${base}/cube.bin`),\n                        ]);\n                        if (dictRes.ok && cubeRes.ok) {\n                            [dicts, cubeBuffer] = await Promise.all([\n                                dictRes.json(),\n                                cubeRes.arrayBuffer(),\n                            ]);\n                            break;\n                        }\n                        lastErr = `HTTP ${dictRes.status}/${cubeRes.status} at ${base}`;\n                    }\n                    catch (e) {\n                        lastErr = e instanceof Error ? e.message : String(e);\n                    }\n                }\n                if (!dicts || !cubeBuffer) {\n                    workerSelf.postMessage({\n                        type: 'NEED_LOCAL_FILES',\n                        reason: lastErr || 'Unable to fetch data files automatically (e.g. opened via file://).',\n                    });\n                    return;\n                }\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                });\n            }\n            else if (msg.type === 'INIT_FROM_BUFFERS') {\n                const dicts = msg.dicts;\n                const cubeBuffer = msg.cubeBuffer;\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                });\n            }\n            else if (msg.type === 'QUERY') {\n                if (!engine) {\n                    throw new Error('CubeQueryEngine is not initialized yet.');\n                }\n                const result = engine.executeQuery(msg.filter, msg.topNLimit || 150, msg.uriSearch || '', msg.uaSearch || '', msg.refererSearch || '');\n                workerSelf.postMessage({\n                    type: 'QUERY_RESULT',\n                    requestId: msg.requestId,\n                    result,\n                });\n            }\n        }\n        catch (err) {\n            workerSelf.postMessage({\n                type: 'ERROR',\n                error: err instanceof Error ? err.message : String(err),\n            });\n        }\n    };\n}\n";
+  window.__INLINE_WORKER_SOURCE__ = "var exports = {};\n\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.CubeQueryEngine = void 0;\nexports.doesRefererKeyMatchTarget = doesRefererKeyMatchTarget;\nexports.sliceRefererAtDepth = sliceRefererAtDepth;\nconst CUBE_MAGIC = 0x49495343;\nconst CUBE_HEADER_BYTES = 16;\nconst UA_CATEGORY_LABELS = {\n    browser: 'Typical Browser',\n    gis: 'GIS Client',\n    monitoring: 'Monitoring / Health Check',\n    bot_script: 'Bots / Scripts',\n};\nconst ALL_UA_CATEGORIES = ['browser', 'gis', 'bot_script', 'monitoring'];\nclass CubeQueryEngine {\n    constructor(dicts, cubeBuffer) {\n        // Precomputed referer depth mapping caches\n        // depthKey -> { groupLabels: string[], refererIdToGroupId: Uint32Array }\n        this.refererDepthCache = new Map();\n        // Precomputed referer target mask cache: normalizedTargetKey -> Uint8Array[referers.length]\n        this.refererTargetMaskCache = new Map();\n        // Precomputed timezone calendar lookup cache: timeZone -> { hourOfDay, dayOfWeek, hourLabels, dayKeys }\n        this.timeZoneLookupCache = new Map();\n        this.dicts = dicts;\n        const header = new DataView(cubeBuffer, 0, CUBE_HEADER_BYTES);\n        const magic = header.getUint32(0, true);\n        if (magic !== CUBE_MAGIC) {\n            throw new Error(`Invalid cube.bin magic header: 0x${magic.toString(16)}`);\n        }\n        const rowCount = header.getUint32(8, true);\n        this.rowCount = rowCount;\n        let offset = CUBE_HEADER_BYTES;\n        this.colTotalBytes = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colTotalTime = new Float64Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 8;\n        this.colUriId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colUaId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colRefererId = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colCount = new Uint32Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 4;\n        this.colHourIdx = new Uint16Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 2;\n        this.colStatusIdx = new Uint8Array(cubeBuffer, offset, rowCount);\n        offset += rowCount * 1;\n        this.colFlags = new Uint8Array(cubeBuffer, offset, rowCount);\n        // Precompute uriId -> serviceId\n        this.uriToServiceId = new Uint32Array(dicts.uris.length);\n        for (let i = 0; i < dicts.uris.length; i++) {\n            this.uriToServiceId[i] = dicts.uris[i].serviceId;\n        }\n        // Precompute uaId -> categoryIdx (0: browser, 1: gis, 2: bot_script, 3: monitoring)\n        this.uaToCategoryIdx = new Uint8Array(dicts.userAgents.length);\n        for (let i = 0; i < dicts.userAgents.length; i++) {\n            const cat = dicts.userAgents[i].category;\n            this.uaToCategoryIdx[i] =\n                cat === 'browser' ? 0 : cat === 'gis' ? 1 : cat === 'bot_script' ? 2 : 3;\n        }\n        // Precompute hour-of-day (0..23) and day-of-week (0..6) for each hourIdx\n        this.hourOfDayByHourIdx = new Uint8Array(dicts.hours.length);\n        this.dayOfWeekByHourIdx = new Uint8Array(dicts.hours.length);\n        for (let i = 0; i < dicts.hours.length; i++) {\n            const dt = new Date(dicts.hours[i]);\n            this.hourOfDayByHourIdx[i] = dt.getUTCHours();\n            this.dayOfWeekByHourIdx[i] = dt.getUTCDay();\n        }\n        this.serviceCounts = new Float64Array(dicts.services.length);\n        this.serviceBytes = new Float64Array(dicts.services.length);\n        this.serviceTimes = new Float64Array(dicts.services.length);\n        this.uriCounts = new Float64Array(dicts.uris.length);\n        this.uriBytes = new Float64Array(dicts.uris.length);\n        this.uriTimes = new Float64Array(dicts.uris.length);\n        this.uaCounts = new Float64Array(dicts.userAgents.length);\n        this.uaBytes = new Float64Array(dicts.userAgents.length);\n        this.uaTimes = new Float64Array(dicts.userAgents.length);\n        this.refererCounts = new Float64Array(dicts.referers.length);\n        this.refererBytes = new Float64Array(dicts.referers.length);\n        this.refererTimes = new Float64Array(dicts.referers.length);\n    }\n    getRefererTargetMask(targetKey) {\n        const norm = normalizeRefererKeyWorker(targetKey);\n        const cached = this.refererTargetMaskCache.get(norm);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const mask = new Uint8Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            if (doesRefererKeyMatchTarget(entry.host, norm) ||\n                (entry.raw !== '-' && doesRefererKeyMatchTarget(entry.raw, norm))) {\n                mask[i] = 1;\n            }\n        }\n        this.refererTargetMaskCache.set(norm, mask);\n        return mask;\n    }\n    getRefererDepthMapping(depth) {\n        const cached = this.refererDepthCache.get(depth);\n        if (cached)\n            return cached;\n        const referers = this.dicts.referers;\n        const groupLabels = [];\n        const labelToId = new Map();\n        const refererIdToGroupId = new Uint32Array(referers.length);\n        for (let i = 0; i < referers.length; i++) {\n            const entry = referers[i];\n            const key = sliceRefererAtDepth(entry, depth);\n            let gId = labelToId.get(key);\n            if (gId === undefined) {\n                gId = groupLabels.length;\n                groupLabels.push(key);\n                labelToId.set(key, gId);\n            }\n            refererIdToGroupId[i] = gId;\n        }\n        const built = { groupLabels, refererIdToGroupId };\n        this.refererDepthCache.set(depth, built);\n        return built;\n    }\n    /**\n     * Returns a cached lookup table mapping each `hourIdx` in `dicts.hours` to its\n     * hour-of-day (0..23), day-of-week (0=Sun..6=Sat), formatted hourly label, and\n     * `YYYY-MM-DD` date key in the requested IANA `timeZone` (defaults to 'UTC').\n     */\n    getTimeZoneLookup(requestedTz) {\n        const cleanTz = (requestedTz || 'UTC').trim() || 'UTC';\n        const isUtc = cleanTz.toUpperCase() === 'UTC';\n        const cacheKey = isUtc ? 'UTC' : cleanTz;\n        const cached = this.timeZoneLookupCache.get(cacheKey);\n        if (cached)\n            return cached;\n        const numHours = this.dicts.hours.length;\n        if (isUtc) {\n            const dayKeys = new Array(numHours);\n            for (let i = 0; i < numHours; i++) {\n                dayKeys[i] = this.dicts.hours[i].slice(0, 10);\n            }\n            const utcLookup = {\n                hourOfDay: this.hourOfDayByHourIdx,\n                dayOfWeek: this.dayOfWeekByHourIdx,\n                hourLabels: this.dicts.hours,\n                dayKeys,\n            };\n            this.timeZoneLookupCache.set('UTC', utcLookup);\n            return utcLookup;\n        }\n        let formatter;\n        try {\n            formatter = new Intl.DateTimeFormat('en-US', {\n                timeZone: cleanTz,\n                year: 'numeric',\n                month: '2-digit',\n                day: '2-digit',\n                weekday: 'short',\n                hour: '2-digit',\n                minute: '2-digit',\n                timeZoneName: 'short',\n                hourCycle: 'h23',\n            });\n        }\n        catch {\n            return this.getTimeZoneLookup('UTC');\n        }\n        const weekdayMap = {\n            Sun: 0,\n            Mon: 1,\n            Tue: 2,\n            Wed: 3,\n            Thu: 4,\n            Fri: 5,\n            Sat: 6,\n        };\n        const hourOfDay = new Uint8Array(numHours);\n        const dayOfWeek = new Uint8Array(numHours);\n        const hourLabels = new Array(numHours);\n        const dayKeys = new Array(numHours);\n        for (let i = 0; i < numHours; i++) {\n            const dt = new Date(this.dicts.hours[i]);\n            const parts = formatter.formatToParts(dt);\n            let year = '1970';\n            let month = '01';\n            let day = '01';\n            let hourNum = 0;\n            let hourStr = '00';\n            let dow = 0;\n            let tzShort = cleanTz;\n            for (const p of parts) {\n                if (p.type === 'year')\n                    year = p.value;\n                else if (p.type === 'month')\n                    month = p.value.padStart(2, '0');\n                else if (p.type === 'day')\n                    day = p.value.padStart(2, '0');\n                else if (p.type === 'hour') {\n                    hourNum = Number(p.value) % 24;\n                    hourStr = String(hourNum).padStart(2, '0');\n                }\n                else if (p.type === 'weekday') {\n                    dow = weekdayMap[p.value] ?? dt.getUTCDay();\n                }\n                else if (p.type === 'timeZoneName') {\n                    tzShort = p.value;\n                }\n            }\n            hourOfDay[i] = hourNum;\n            dayOfWeek[i] = dow;\n            const dayKey = `${year}-${month}-${day}`;\n            dayKeys[i] = dayKey;\n            hourLabels[i] = `${dayKey} ${hourStr}:00 ${tzShort}`;\n        }\n        const builtLookup = { hourOfDay, dayOfWeek, hourLabels, dayKeys };\n        this.timeZoneLookupCache.set(cacheKey, builtLookup);\n        return builtLookup;\n    }\n    executeQuery(filter, topNLimit = 150, uriSearch = '', uaSearch = '', refererSearch = '') {\n        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        const numHours = this.dicts.hours.length;\n        const startHour = Math.max(0, Math.min(filter.startHourIdx ?? 0, numHours - 1));\n        const endHour = Math.max(startHour, Math.min(filter.endHourIdx ?? numHours - 1, numHours - 1));\n        const excludeHealth = Boolean(filter.excludeHealthChecks);\n        // Build fastUint8 lookup masks for each facet dimension (ignore out-of-range IDs safely)\n        const validServiceIds = (filter.selectedServiceIds || []).filter((id) => Number.isInteger(id) && id >= 0 && id < this.dicts.services.length);\n        const validUriIds = (filter.selectedUriIds || []).filter((id) => Number.isInteger(id) && id >= 0 && id < this.dicts.uris.length);\n        const hasServiceFilter = validServiceIds.length > 0;\n        const hasUriFilter = validUriIds.length > 0;\n        let uriAllowedMask = null;\n        if (hasServiceFilter || hasUriFilter) {\n            uriAllowedMask = new Uint8Array(this.dicts.uris.length);\n            const serviceSet = hasServiceFilter ? new Set(validServiceIds) : null;\n            const uriSet = hasUriFilter ? new Set(validUriIds) : null;\n            for (let i = 0; i < this.dicts.uris.length; i++) {\n                const sMatch = serviceSet ? serviceSet.has(this.uriToServiceId[i]) : true;\n                const uMatch = uriSet ? uriSet.has(i) : true;\n                if (sMatch && uMatch) {\n                    uriAllowedMask[i] = 1;\n                }\n            }\n        }\n        const validUaIds = (filter.selectedUaIds || []).filter((id) => Number.isInteger(id) && id >= 0 && id < this.dicts.userAgents.length);\n        const hasUaCatFilter = filter.selectedUaCategories && filter.selectedUaCategories.length > 0;\n        const hasUaIdFilter = validUaIds.length > 0;\n        let uaAllowedMask = null;\n        if (hasUaCatFilter || hasUaIdFilter) {\n            uaAllowedMask = new Uint8Array(this.dicts.userAgents.length);\n            const catSet = hasUaCatFilter ? new Set(filter.selectedUaCategories) : null;\n            const idSet = hasUaIdFilter ? new Set(validUaIds) : null;\n            for (let i = 0; i < this.dicts.userAgents.length; i++) {\n                const cMatch = catSet ? catSet.has(this.dicts.userAgents[i].category) : true;\n                const iMatch = idSet ? idSet.has(i) : true;\n                if (cMatch && iMatch) {\n                    uaAllowedMask[i] = 1;\n                }\n            }\n        }\n        const refMapping = this.getRefererDepthMapping(filter.refererDepth);\n        const refIdToGroup = refMapping.refererIdToGroupId;\n        const numRefGroups = refMapping.groupLabels.length;\n        const hasRefFilter = filter.selectedRefererKeys && filter.selectedRefererKeys.length > 0;\n        const hasTagIdFilter = filter.selectedTagIds && filter.selectedTagIds.length > 0;\n        const tagFilterKeys = filter.tagFilterKeys || [];\n        let refIdAllowedMask = null;\n        if (hasRefFilter || hasTagIdFilter) {\n            const numReferers = this.dicts.referers.length;\n            let selectedRefMask = null;\n            if (hasRefFilter) {\n                selectedRefMask = new Uint8Array(numReferers);\n                for (const key of filter.selectedRefererKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedRefMask[r] = 1;\n                    }\n                }\n            }\n            let selectedTagMask = null;\n            if (hasTagIdFilter) {\n                selectedTagMask = new Uint8Array(numReferers);\n                for (const key of tagFilterKeys) {\n                    const m = this.getRefererTargetMask(key);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            selectedTagMask[r] = 1;\n                    }\n                }\n            }\n            if (selectedRefMask && selectedTagMask) {\n                refIdAllowedMask = new Uint8Array(numReferers);\n                for (let r = 0; r < numReferers; r++) {\n                    if (selectedRefMask[r] === 1 && selectedTagMask[r] === 1) {\n                        refIdAllowedMask[r] = 1;\n                    }\n                }\n            }\n            else {\n                refIdAllowedMask = selectedRefMask || selectedTagMask;\n            }\n        }\n        const hasStatusFilter = filter.selectedStatuses && filter.selectedStatuses.length > 0;\n        let statusIdxAllowedMask = null;\n        if (hasStatusFilter) {\n            statusIdxAllowedMask = new Uint8Array(this.dicts.statuses.length);\n            const stSet = new Set(filter.selectedStatuses);\n            for (let s = 0; s < this.dicts.statuses.length; s++) {\n                const code = this.dicts.statuses[s];\n                const cls = Math.floor(code / 100);\n                if (stSet.has(code) || stSet.has(cls)) {\n                    statusIdxAllowedMask[s] = 1;\n                }\n            }\n        }\n        // Reset accumulation buffers\n        const useServiceRollup = filter.uriMode === 'service';\n        if (useServiceRollup) {\n            this.serviceCounts.fill(0);\n            this.serviceBytes.fill(0);\n            this.serviceTimes.fill(0);\n        }\n        else {\n            this.uriCounts.fill(0);\n            this.uriBytes.fill(0);\n            this.uriTimes.fill(0);\n        }\n        this.uaCounts.fill(0);\n        this.uaBytes.fill(0);\n        this.uaTimes.fill(0);\n        const hasTaggedKeys = filter.taggedRefererKeys && filter.taggedRefererKeys.length > 0;\n        if (hasTaggedKeys) {\n            this.refererCounts.fill(0);\n            this.refererBytes.fill(0);\n            this.refererTimes.fill(0);\n        }\n        const refGroupCounts = new Float64Array(numRefGroups);\n        const refGroupBytes = new Float64Array(numRefGroups);\n        const refGroupTimes = new Float64Array(numRefGroups);\n        const hourCounts = new Float64Array(numHours);\n        const hourBytes = new Float64Array(numHours);\n        const hourTimes = new Float64Array(numHours);\n        const hourOfDayHistogram = new Float64Array(24);\n        const dayOfWeekHistogram = new Float64Array(7);\n        const statusCounts = new Float64Array(this.dicts.statuses.length);\n        const statusBytes = new Float64Array(this.dicts.statuses.length);\n        let totalRequests = 0;\n        let totalBytes = 0;\n        let totalTimeMs = 0;\n        let matchedTuples = 0;\n        // Binary search for starting tuple row since colHourIdx is sorted ascending\n        const colHourIdx = this.colHourIdx;\n        const rowCount = this.rowCount;\n        let lo = 0;\n        let hi = rowCount - 1;\n        let startRow = 0;\n        while (lo <= hi) {\n            const mid = (lo + hi) >>> 1;\n            if (colHourIdx[mid] < startHour) {\n                lo = mid + 1;\n            }\n            else {\n                startRow = mid;\n                hi = mid - 1;\n            }\n        }\n        const colFlags = this.colFlags;\n        const colStatusIdx = this.colStatusIdx;\n        const colUriId = this.colUriId;\n        const colUaId = this.colUaId;\n        const colRefererId = this.colRefererId;\n        const colCount = this.colCount;\n        const colTotalBytes = this.colTotalBytes;\n        const colTotalTime = this.colTotalTime;\n        const uriToServiceId = this.uriToServiceId;\n        const tzLookup = this.getTimeZoneLookup(filter.displayTimeZone);\n        const hourOfDayByHourIdx = tzLookup.hourOfDay;\n        const dayOfWeekByHourIdx = tzLookup.dayOfWeek;\n        const compiledRules = filter.ruleGroups && filter.ruleGroups.length > 0\n            ? this.compileRuleGroups(filter.ruleGroups, filter.refererTags || [])\n            : [];\n        const hasCompiledRules = compiledRules.length > 0;\n        let simBlockedRequests = 0;\n        let simBlockedBytes = 0;\n        for (let i = startRow; i < rowCount; i++) {\n            const h = colHourIdx[i];\n            if (h > endHour) {\n                break;\n            }\n            if (excludeHealth && (colFlags[i] & 1) !== 0) {\n                continue;\n            }\n            const stIdx = colStatusIdx[i];\n            if (statusIdxAllowedMask !== null && statusIdxAllowedMask[stIdx] === 0) {\n                continue;\n            }\n            const uId = colUriId[i];\n            if (uriAllowedMask !== null && uriAllowedMask[uId] === 0) {\n                continue;\n            }\n            const aId = colUaId[i];\n            if (uaAllowedMask !== null && uaAllowedMask[aId] === 0) {\n                continue;\n            }\n            const rId = colRefererId[i];\n            if (refIdAllowedMask !== null && refIdAllowedMask[rId] === 0) {\n                continue;\n            }\n            const rGroup = refIdToGroup[rId];\n            const c = colCount[i];\n            const b = colTotalBytes[i];\n            const t = colTotalTime[i];\n            matchedTuples++;\n            totalRequests += c;\n            totalBytes += b;\n            totalTimeMs += t;\n            if (hasCompiledRules) {\n                const isHealthTuple = (colFlags[i] & 1) !== 0;\n                for (let gIdx = 0; gIdx < compiledRules.length; gIdx++) {\n                    const cg = compiledRules[gIdx];\n                    if (cg.exemptHealthChecks && isHealthTuple) {\n                        continue;\n                    }\n                    if (cg.unconditionalBlockUriMask !== null && cg.unconditionalBlockUriMask[uId] === 1) {\n                        if (cg.explicitAllowUaOverrideMask === null || cg.explicitAllowUaOverrideMask[aId] === 0) {\n                            cg.matchedScopeRequests += c;\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                    }\n                    if (cg.scopeUriMask === null || cg.scopeUriMask[uId] === 1) {\n                        cg.matchedScopeRequests += c;\n                        if ((cg.blockedUaMask !== null && cg.blockedUaMask[aId] === 1) ||\n                            (cg.blockedRefMask !== null && cg.blockedRefMask[rId] === 1)) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.allowedRefMask !== null && cg.allowedRefMask[rId] === 0) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.allowedUaMask !== null && cg.allowedUaMask[aId] === 0) {\n                            cg.blockedRequests += c;\n                            cg.blockedBytes += b;\n                            simBlockedRequests += c;\n                            simBlockedBytes += b;\n                            break;\n                        }\n                        if (cg.isPureAllowEndpointRule) {\n                            break;\n                        }\n                    }\n                }\n            }\n            hourCounts[h] += c;\n            hourBytes[h] += b;\n            hourTimes[h] += t;\n            hourOfDayHistogram[hourOfDayByHourIdx[h]] += c;\n            dayOfWeekHistogram[dayOfWeekByHourIdx[h]] += c;\n            statusCounts[stIdx] += c;\n            statusBytes[stIdx] += b;\n            if (useServiceRollup) {\n                const sId = uriToServiceId[uId];\n                this.serviceCounts[sId] += c;\n                this.serviceBytes[sId] += b;\n                this.serviceTimes[sId] += t;\n            }\n            else {\n                this.uriCounts[uId] += c;\n                this.uriBytes[uId] += b;\n                this.uriTimes[uId] += t;\n            }\n            this.uaCounts[aId] += c;\n            this.uaBytes[aId] += b;\n            this.uaTimes[aId] += t;\n            refGroupCounts[rGroup] += c;\n            refGroupBytes[rGroup] += b;\n            refGroupTimes[rGroup] += t;\n            if (hasTaggedKeys) {\n                this.refererCounts[rId] += c;\n                this.refererBytes[rId] += b;\n                this.refererTimes[rId] += t;\n            }\n        }\n        // Build Time Series (hourly if <= 14 days / 336 hours, otherwise daily)\n        const spanHours = endHour - startHour + 1;\n        const timeGranularity = spanHours <= 336 ? 'hour' : 'day';\n        const timeSeries = [];\n        if (timeGranularity === 'hour') {\n            for (let h = startHour; h <= endHour; h++) {\n                const c = hourCounts[h];\n                timeSeries.push({\n                    hourIdx: h,\n                    label: tzLookup.hourLabels[h],\n                    count: c,\n                    bytes: hourBytes[h],\n                    avgTimeMs: c > 0 ? hourTimes[h] / c : 0,\n                });\n            }\n        }\n        else {\n            const dayMap = new Map();\n            for (let h = startHour; h <= endHour; h++) {\n                const dayKey = tzLookup.dayKeys[h];\n                let bucket = dayMap.get(dayKey);\n                if (!bucket) {\n                    bucket = { firstHourIdx: h, count: 0, bytes: 0, time: 0 };\n                    dayMap.set(dayKey, bucket);\n                }\n                bucket.count += hourCounts[h];\n                bucket.bytes += hourBytes[h];\n                bucket.time += hourTimes[h];\n            }\n            for (const [dayKey, b] of dayMap.entries()) {\n                timeSeries.push({\n                    hourIdx: b.firstHourIdx,\n                    label: dayKey,\n                    count: b.count,\n                    bytes: b.bytes,\n                    avgTimeMs: b.count > 0 ? b.time / b.count : 0,\n                });\n            }\n        }\n        // Build Status Breakdown\n        const statusBreakdown = [];\n        for (let s = 0; s < this.dicts.statuses.length; s++) {\n            const c = statusCounts[s];\n            if (c > 0) {\n                statusBreakdown.push({\n                    status: this.dicts.statuses[s],\n                    count: c,\n                    bytes: statusBytes[s],\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                });\n            }\n        }\n        statusBreakdown.sort((a, b) => b.count - a.count);\n        // Build URI / Service Facet Rows\n        const uriSearchLower = uriSearch.trim().toLowerCase();\n        const uriRowsAll = [];\n        let totalDistinctUris = 0;\n        if (useServiceRollup) {\n            const selectedSet = new Set(filter.selectedServiceIds);\n            for (let sId = 0; sId < this.dicts.services.length; sId++) {\n                const c = this.serviceCounts[sId];\n                if (c <= 0 && !selectedSet.has(sId))\n                    continue;\n                totalDistinctUris++;\n                const srv = this.dicts.services[sId];\n                if (uriSearchLower && !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: sId,\n                    label: srv.label,\n                    sublabel: srv.serviceType,\n                    category: srv.folder || srv.serviceType,\n                    count: c,\n                    bytes: this.serviceBytes[sId],\n                    totalTimeMs: this.serviceTimes[sId],\n                    avgTimeMs: c > 0 ? this.serviceTimes[sId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(sId),\n                });\n            }\n        }\n        else {\n            const selectedSet = new Set(filter.selectedUriIds);\n            for (let uId = 0; uId < this.dicts.uris.length; uId++) {\n                const c = this.uriCounts[uId];\n                if (c <= 0 && !selectedSet.has(uId))\n                    continue;\n                totalDistinctUris++;\n                const u = this.dicts.uris[uId];\n                const srv = this.dicts.services[u.serviceId];\n                if (uriSearchLower &&\n                    !u.stem.toLowerCase().includes(uriSearchLower) &&\n                    !srv.label.toLowerCase().includes(uriSearchLower)) {\n                    continue;\n                }\n                uriRowsAll.push({\n                    key: uId,\n                    label: u.stem,\n                    sublabel: `${srv.label} • ${u.operation}`,\n                    category: u.operation,\n                    count: c,\n                    bytes: this.uriBytes[uId],\n                    totalTimeMs: this.uriTimes[uId],\n                    avgTimeMs: c > 0 ? this.uriTimes[uId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: selectedSet.has(uId),\n                });\n            }\n        }\n        uriRowsAll.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const uriRows = uriRowsAll.slice(0, topNLimit);\n        // Build User-Agent Facet Rows\n        const uaSearchLower = uaSearch.trim().toLowerCase();\n        const uaRows = [];\n        let totalDistinctUas = 0;\n        const selectedUaIdSet = new Set(filter.selectedUaIds);\n        const selectedUaCatSet = new Set(filter.selectedUaCategories);\n        for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n            if (this.uaCounts[aId] > 0)\n                totalDistinctUas++;\n        }\n        if (filter.uaMode === 'category') {\n            const catGroups = new Map();\n            for (const cat of ALL_UA_CATEGORIES) {\n                catGroups.set(cat, { count: 0, bytes: 0, time: 0, children: [] });\n            }\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower) &&\n                    !UA_CATEGORY_LABELS[ua.category].toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                const grp = catGroups.get(ua.category);\n                grp.count += c;\n                grp.bytes += this.uaBytes[aId];\n                grp.time += this.uaTimes[aId];\n                grp.children.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: ua.family,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            for (const cat of ALL_UA_CATEGORIES) {\n                const grp = catGroups.get(cat);\n                const isCatSelected = selectedUaCatSet.has(cat);\n                if (grp.count <= 0 && !isCatSelected && grp.children.length === 0)\n                    continue;\n                grp.children.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n                const totalChildrenCount = grp.children.length;\n                const topChildren = grp.children.slice(0, 50);\n                uaRows.push({\n                    key: cat,\n                    label: UA_CATEGORY_LABELS[cat],\n                    sublabel: `${totalChildrenCount.toLocaleString()} distinct strings`,\n                    category: cat,\n                    count: grp.count,\n                    bytes: grp.bytes,\n                    totalTimeMs: grp.time,\n                    avgTimeMs: grp.count > 0 ? grp.time / grp.count : 0,\n                    percent: totalRequests > 0 ? (grp.count / totalRequests) * 100 : 0,\n                    isSelected: isCatSelected,\n                    children: topChildren,\n                });\n            }\n            uaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        }\n        else {\n            const allRawUaRows = [];\n            for (let aId = 0; aId < this.dicts.userAgents.length; aId++) {\n                const c = this.uaCounts[aId];\n                const isSel = selectedUaIdSet.has(aId);\n                if (c <= 0 && !isSel)\n                    continue;\n                const ua = this.dicts.userAgents[aId];\n                if (uaSearchLower &&\n                    !ua.display.toLowerCase().includes(uaSearchLower) &&\n                    !ua.family.toLowerCase().includes(uaSearchLower)) {\n                    continue;\n                }\n                allRawUaRows.push({\n                    key: aId,\n                    label: ua.display,\n                    sublabel: `${UA_CATEGORY_LABELS[ua.category]} • ${ua.family}`,\n                    category: ua.category,\n                    count: c,\n                    bytes: this.uaBytes[aId],\n                    totalTimeMs: this.uaTimes[aId],\n                    avgTimeMs: c > 0 ? this.uaTimes[aId] / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                    isSelected: isSel,\n                });\n            }\n            allRawUaRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n            uaRows.push(...allRawUaRows.slice(0, topNLimit));\n        }\n        // Build Referer Facet Rows at active depth\n        const refSearchLower = refererSearch.trim().toLowerCase();\n        const selectedRefSet = new Set(filter.selectedRefererKeys);\n        const allRefRows = [];\n        let totalDistinctReferers = 0;\n        for (let gId = 0; gId < numRefGroups; gId++) {\n            const c = refGroupCounts[gId];\n            const label = refMapping.groupLabels[gId];\n            const isSel = selectedRefSet.has(label);\n            if (c <= 0 && !isSel)\n                continue;\n            totalDistinctReferers++;\n            if (refSearchLower && !label.toLowerCase().includes(refSearchLower)) {\n                continue;\n            }\n            allRefRows.push({\n                key: label,\n                label,\n                count: c,\n                bytes: refGroupBytes[gId],\n                totalTimeMs: refGroupTimes[gId],\n                avgTimeMs: c > 0 ? refGroupTimes[gId] / c : 0,\n                percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                isSelected: isSel,\n            });\n        }\n        allRefRows.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.count - a.count);\n        const refererRows = allRefRows.slice(0, topNLimit);\n        // Build exact metrics lookup for tagged referers and their active-depth matches\n        const refererMetricsByKey = {};\n        for (const r of refererRows) {\n            const k = String(r.key);\n            refererMetricsByKey[k] = {\n                key: k,\n                count: r.count,\n                bytes: r.bytes,\n                totalTimeMs: r.totalTimeMs,\n                avgTimeMs: r.avgTimeMs,\n                percent: r.percent,\n            };\n        }\n        if (hasTaggedKeys && filter.taggedRefererKeys) {\n            const numReferers = this.dicts.referers.length;\n            for (const targetKey of filter.taggedRefererKeys) {\n                const mask = this.getRefererTargetMask(targetKey);\n                let c = 0;\n                let b = 0;\n                let t = 0;\n                for (let r = 0; r < numReferers; r++) {\n                    if (mask[r] === 1) {\n                        c += this.refererCounts[r];\n                        b += this.refererBytes[r];\n                        t += this.refererTimes[r];\n                    }\n                }\n                const summary = {\n                    key: targetKey,\n                    count: c,\n                    bytes: b,\n                    totalTimeMs: t,\n                    avgTimeMs: c > 0 ? t / c : 0,\n                    percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                };\n                refererMetricsByKey[targetKey] = summary;\n                refererMetricsByKey[normalizeRefererKeyWorker(targetKey)] = summary;\n            }\n            // Also include active-depth group rows that match any tagged referer key even if outside topNLimit\n            const normalizedTargets = filter.taggedRefererKeys.map(normalizeRefererKeyWorker);\n            for (let gId = 0; gId < numRefGroups; gId++) {\n                const c = refGroupCounts[gId];\n                if (c <= 0)\n                    continue;\n                const label = refMapping.groupLabels[gId];\n                if (refererMetricsByKey[label])\n                    continue;\n                for (const targ of normalizedTargets) {\n                    if (doesRefererKeyMatchTarget(label, targ)) {\n                        const b = refGroupBytes[gId];\n                        const t = refGroupTimes[gId];\n                        refererMetricsByKey[label] = {\n                            key: label,\n                            count: c,\n                            bytes: b,\n                            totalTimeMs: t,\n                            avgTimeMs: c > 0 ? t / c : 0,\n                            percent: totalRequests > 0 ? (c / totalRequests) * 100 : 0,\n                        };\n                        break;\n                    }\n                }\n            }\n        }\n        let ruleImpact;\n        if (filter.ruleGroups) {\n            const byGroupId = {};\n            for (const g of filter.ruleGroups) {\n                byGroupId[g.id] = {\n                    blockedRequests: 0,\n                    blockedBytes: 0,\n                    matchedScopeRequests: 0,\n                };\n            }\n            for (const cg of compiledRules) {\n                byGroupId[cg.id] = {\n                    blockedRequests: cg.blockedRequests,\n                    blockedBytes: cg.blockedBytes,\n                    matchedScopeRequests: cg.matchedScopeRequests,\n                };\n            }\n            ruleImpact = {\n                totalEvaluatedRequests: totalRequests,\n                totalEvaluatedBytes: totalBytes,\n                blockedRequests: simBlockedRequests,\n                blockedBytes: simBlockedBytes,\n                blockedPercent: totalRequests > 0 ? (simBlockedRequests / totalRequests) * 100 : 0,\n                allowedRequests: Math.max(0, totalRequests - simBlockedRequests),\n                allowedBytes: Math.max(0, totalBytes - simBlockedBytes),\n                byGroupId,\n            };\n        }\n        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();\n        return {\n            totalRequests,\n            totalBytes,\n            totalTimeMs,\n            avgTimeMs: totalRequests > 0 ? totalTimeMs / totalRequests : 0,\n            matchedTuples,\n            queryElapsedMs: Math.round((t1 - t0) * 100) / 100,\n            timeGranularity,\n            timeSeries,\n            hourOfDayHistogram: Array.from(hourOfDayHistogram),\n            dayOfWeekHistogram: Array.from(dayOfWeekHistogram),\n            statusBreakdown,\n            uriRows,\n            uaRows,\n            refererRows,\n            refererMetricsByKey,\n            ruleImpact,\n            totalDistinctUris,\n            totalDistinctUas,\n            totalDistinctReferers,\n        };\n    }\n    /**\n     * Evaluates a set of `RewriteRuleGroup` definitions against the active `FilterState`\n     * and returns the simulated traffic impact (`RuleImpactSummary`).\n     */\n    evaluateRuleGroupsImpact(filter, groups, tags = []) {\n        const res = this.executeQuery({\n            ...filter,\n            ruleGroups: [...groups],\n            refererTags: [...tags],\n        });\n        return (res.ruleImpact || {\n            totalEvaluatedRequests: res.totalRequests,\n            totalEvaluatedBytes: res.totalBytes,\n            blockedRequests: 0,\n            blockedBytes: 0,\n            blockedPercent: 0,\n            allowedRequests: res.totalRequests,\n            allowedBytes: res.totalBytes,\n            byGroupId: {},\n        });\n    }\n    compileRuleGroups(groups, allTags) {\n        const compiled = [];\n        const numUris = this.dicts.uris.length;\n        const numUas = this.dicts.userAgents.length;\n        const numReferers = this.dicts.referers.length;\n        const tagMap = new Map();\n        for (const t of allTags) {\n            tagMap.set(t.id, t);\n        }\n        for (const group of groups) {\n            if (!group.enabled)\n                continue;\n            const totalItems = group.services.length +\n                group.uris.length +\n                group.userAgents.length +\n                group.referers.length +\n                group.refererTags.length;\n            if (totalItems === 0)\n                continue;\n            const allowedServices = group.services.filter((s) => s.decision === 'allow');\n            const blockedServices = group.services.filter((s) => s.decision === 'block');\n            const allowedUris = group.uris.filter((u) => u.decision === 'allow');\n            const blockedUris = group.uris.filter((u) => u.decision === 'block');\n            const allowedUas = group.userAgents.filter((u) => u.decision === 'allow');\n            const blockedUas = group.userAgents.filter((u) => u.decision === 'block');\n            const allowedRefKeys = [];\n            const blockedRefKeys = [];\n            for (const r of group.referers) {\n                if (r.decision === 'allow')\n                    allowedRefKeys.push(r.key);\n                else\n                    blockedRefKeys.push(r.key);\n            }\n            for (const rt of group.refererTags) {\n                const tagObj = tagMap.get(rt.tagId) ||\n                    allTags.find((t) => t.name.toLowerCase() === rt.tagName.toLowerCase());\n                if (!tagObj)\n                    continue;\n                for (const item of tagObj.items) {\n                    if (rt.decision === 'allow')\n                        allowedRefKeys.push(item.key);\n                    else\n                        blockedRefKeys.push(item.key);\n                }\n            }\n            const hasUaOrRefConditions = allowedUas.length > 0 ||\n                blockedUas.length > 0 ||\n                allowedRefKeys.length > 0 ||\n                blockedRefKeys.length > 0;\n            const hasAllowedScope = allowedServices.length > 0 || allowedUris.length > 0;\n            const hasBlockedScope = blockedServices.length > 0 || blockedUris.length > 0;\n            const buildUriMask = (srvList, uriList) => {\n                const mask = new Uint8Array(numUris);\n                const srvSet = new Set();\n                const srvLabelLowerSet = new Set();\n                const srvTupleLowerSet = new Set();\n                for (const s of srvList) {\n                    if (typeof s.serviceId === 'number' &&\n                        s.serviceId >= 0 &&\n                        s.serviceId < this.dicts.services.length &&\n                        (!s.label ||\n                            this.dicts.services[s.serviceId].label.trim().toLowerCase() ===\n                                s.label.trim().toLowerCase())) {\n                        srvSet.add(s.serviceId);\n                    }\n                    else {\n                        if (s.label) {\n                            srvLabelLowerSet.add(s.label.trim().toLowerCase());\n                        }\n                        if (s.serviceName) {\n                            srvTupleLowerSet.add(`${(s.folder || '').toLowerCase()}|${s.serviceName.toLowerCase()}|${(s.serviceType || '').toLowerCase()}`);\n                        }\n                    }\n                }\n                if (srvLabelLowerSet.size > 0 || srvTupleLowerSet.size > 0) {\n                    for (let sid = 0; sid < this.dicts.services.length; sid++) {\n                        const se = this.dicts.services[sid];\n                        const tuple = `${(se.folder || '').toLowerCase()}|${se.serviceName.toLowerCase()}|${se.serviceType.toLowerCase()}`;\n                        if (srvLabelLowerSet.has(se.label.trim().toLowerCase()) ||\n                            srvTupleLowerSet.has(tuple)) {\n                            srvSet.add(sid);\n                        }\n                    }\n                }\n                const uriSet = new Set();\n                const uriStemLowerSet = new Set();\n                for (const u of uriList) {\n                    if (typeof u.uriId === 'number' &&\n                        u.uriId >= 0 &&\n                        u.uriId < numUris &&\n                        (!u.stem ||\n                            this.dicts.uris[u.uriId].stem.trim().toLowerCase() ===\n                                u.stem.trim().toLowerCase())) {\n                        uriSet.add(u.uriId);\n                    }\n                    else if (u.stem) {\n                        uriStemLowerSet.add(u.stem.trim().toLowerCase());\n                    }\n                }\n                for (let u = 0; u < numUris; u++) {\n                    if (uriSet.has(u) ||\n                        srvSet.has(this.uriToServiceId[u]) ||\n                        (uriStemLowerSet.size > 0 &&\n                            uriStemLowerSet.has(this.dicts.uris[u].stem.trim().toLowerCase()))) {\n                        mask[u] = 1;\n                    }\n                }\n                return mask;\n            };\n            let unconditionalBlockUriMask = null;\n            if (hasBlockedScope && (!hasUaOrRefConditions || hasAllowedScope)) {\n                unconditionalBlockUriMask = buildUriMask(blockedServices, blockedUris);\n            }\n            let scopeUriMask = null;\n            if (hasAllowedScope) {\n                scopeUriMask = buildUriMask(allowedServices, allowedUris);\n            }\n            else if (hasBlockedScope && hasUaOrRefConditions) {\n                scopeUriMask = buildUriMask(blockedServices, blockedUris);\n            }\n            const buildUaMask = (uaList) => {\n                const mask = new Uint8Array(numUas);\n                const catSet = new Set();\n                const idSet = new Set();\n                const labelLowerSet = new Set();\n                for (const item of uaList) {\n                    if (item.kind === 'category' && item.category) {\n                        catSet.add(item.category);\n                    }\n                    else {\n                        if (typeof item.uaId === 'number') {\n                            idSet.add(item.uaId);\n                        }\n                        if (item.label) {\n                            labelLowerSet.add(item.label.trim().toLowerCase());\n                        }\n                        if (item.raw) {\n                            labelLowerSet.add(item.raw.trim().toLowerCase());\n                        }\n                    }\n                }\n                for (let a = 0; a < numUas; a++) {\n                    const entry = this.dicts.userAgents[a];\n                    if (idSet.has(a) ||\n                        catSet.has(entry.category) ||\n                        labelLowerSet.has(entry.display.toLowerCase()) ||\n                        labelLowerSet.has(entry.raw.toLowerCase())) {\n                        mask[a] = 1;\n                    }\n                }\n                return mask;\n            };\n            const explicitAllowUaOverrideMask = allowedUas.length > 0 ? buildUaMask(allowedUas) : null;\n            let blockedUaMask = null;\n            if (blockedUas.length > 0) {\n                blockedUaMask = buildUaMask(blockedUas);\n                // Explicit raw UA allow overrides a category block\n                const rawAllowedUas = allowedUas.filter((u) => u.kind === 'raw');\n                if (rawAllowedUas.length > 0) {\n                    const rawAllowMask = buildUaMask(rawAllowedUas);\n                    for (let a = 0; a < numUas; a++) {\n                        if (rawAllowMask[a] === 1) {\n                            blockedUaMask[a] = 0;\n                        }\n                    }\n                }\n            }\n            const allowedUaMask = allowedUas.length > 0 ? explicitAllowUaOverrideMask : null;\n            let allowedRefMask = null;\n            if (allowedRefKeys.length > 0) {\n                allowedRefMask = new Uint8Array(numReferers);\n                for (const k of allowedRefKeys) {\n                    const m = this.getRefererTargetMask(k);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            allowedRefMask[r] = 1;\n                    }\n                }\n                if (group.allowEmptyReferer) {\n                    const directMask = this.getRefererTargetMask('(Direct / None)');\n                    for (let r = 0; r < numReferers; r++) {\n                        if (directMask[r] === 1)\n                            allowedRefMask[r] = 1;\n                    }\n                }\n            }\n            let blockedRefMask = null;\n            if (blockedRefKeys.length > 0) {\n                blockedRefMask = new Uint8Array(numReferers);\n                for (const k of blockedRefKeys) {\n                    const m = this.getRefererTargetMask(k);\n                    for (let r = 0; r < numReferers; r++) {\n                        if (m[r] === 1)\n                            blockedRefMask[r] = 1;\n                    }\n                }\n            }\n            compiled.push({\n                id: group.id,\n                exemptHealthChecks: Boolean(group.exemptHealthChecks),\n                unconditionalBlockUriMask,\n                explicitAllowUaOverrideMask,\n                scopeUriMask,\n                blockedUaMask,\n                allowedUaMask,\n                blockedRefMask,\n                allowedRefMask,\n                isPureAllowEndpointRule: hasAllowedScope && !hasUaOrRefConditions,\n                blockedRequests: 0,\n                blockedBytes: 0,\n                matchedScopeRequests: 0,\n            });\n        }\n        return compiled;\n    }\n}\nexports.CubeQueryEngine = CubeQueryEngine;\nfunction normalizeRefererKeyWorker(value) {\n    const trimmed = (value || '').trim();\n    if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === '(direct / none)') {\n        return '(direct / none)';\n    }\n    return trimmed.toLowerCase();\n}\nfunction extractHostWorker(refererKeyOrUrl) {\n    const norm = normalizeRefererKeyWorker(refererKeyOrUrl);\n    if (norm === '(direct / none)')\n        return norm;\n    let working = norm;\n    const schemeMatch = working.match(/^[a-z][a-z0-9+.-]*:\\/\\/(.*)$/i);\n    if (schemeMatch) {\n        working = schemeMatch[1];\n    }\n    else if (working.startsWith('//')) {\n        working = working.slice(2);\n    }\n    const slashIdx = working.search(/[/?#]/);\n    let hostPort = slashIdx >= 0 ? working.slice(0, slashIdx) : working;\n    const atIdx = hostPort.lastIndexOf('@');\n    if (atIdx >= 0)\n        hostPort = hostPort.slice(atIdx + 1);\n    if (!hostPort.startsWith('[')) {\n        const colonIdx = hostPort.indexOf(':');\n        if (colonIdx >= 0)\n            hostPort = hostPort.slice(0, colonIdx);\n    }\n    hostPort = hostPort.replace(/\\.+$/, '').trim();\n    if (hostPort.startsWith('www.') && hostPort.length > 4) {\n        hostPort = hostPort.slice(4);\n    }\n    return hostPort || '(direct / none)';\n}\nfunction isIpLiteralWorker(host) {\n    return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(host) || host.startsWith('[') || host.includes(':');\n}\nfunction doesRefererKeyMatchTarget(candidate, target) {\n    const candNorm = normalizeRefererKeyWorker(candidate);\n    const targNorm = normalizeRefererKeyWorker(target);\n    if (!candNorm || !targNorm)\n        return false;\n    if (candNorm === targNorm)\n        return true;\n    if (candNorm === '(direct / none)' || targNorm === '(direct / none)')\n        return false;\n    const targetIsFullUrl = targNorm.includes('://') || targNorm.includes('/');\n    if (targetIsFullUrl) {\n        if (candNorm.startsWith(targNorm)) {\n            const nextChar = candNorm.charAt(targNorm.length);\n            if (targNorm.endsWith('/') || nextChar === '/' || nextChar === '?' || nextChar === '#') {\n                return true;\n            }\n        }\n        return false;\n    }\n    const targHost = extractHostWorker(targNorm);\n    const candHost = extractHostWorker(candNorm);\n    if (candHost === targHost)\n        return true;\n    if (!isIpLiteralWorker(targHost) && !isIpLiteralWorker(candHost)) {\n        if (candHost.endsWith('.' + targHost))\n            return true;\n    }\n    return false;\n}\nfunction sliceRefererAtDepth(entry, depth) {\n    if (depth === -1) {\n        return entry.raw === '-' ? '(Direct / None)' : entry.raw;\n    }\n    if (depth === 0 || entry.isIpOrSpecial) {\n        return entry.host;\n    }\n    const count = Math.min(Math.max(1, depth), entry.revLabels.length);\n    const sliced = [];\n    for (let i = count - 1; i >= 0; i--) {\n        sliced.push(entry.revLabels[i]);\n    }\n    return sliced.join('.');\n}\n// Browser Web Worker message loop (active only when running inside a Web Worker)\nconst isBrowserWorker = typeof self !== 'undefined' &&\n    typeof self.postMessage === 'function' &&\n    typeof window === 'undefined';\nif (isBrowserWorker) {\n    let engine = null;\n    const workerSelf = self;\n    workerSelf.onmessage = async (ev) => {\n        const msg = ev.data;\n        if (!msg || typeof msg.type !== 'string')\n            return;\n        try {\n            if (msg.type === 'INIT') {\n                const baseCandidates = ['/data', '../data', './data'];\n                let dicts = null;\n                let cubeBuffer = null;\n                let lastErr = '';\n                for (const base of baseCandidates) {\n                    try {\n                        const [dictRes, cubeRes] = await Promise.all([\n                            fetch(`${base}/dictionaries.json`),\n                            fetch(`${base}/cube.bin`),\n                        ]);\n                        if (dictRes.ok && cubeRes.ok) {\n                            [dicts, cubeBuffer] = await Promise.all([\n                                dictRes.json(),\n                                cubeRes.arrayBuffer(),\n                            ]);\n                            break;\n                        }\n                        lastErr = `HTTP ${dictRes.status}/${cubeRes.status} at ${base}`;\n                    }\n                    catch (e) {\n                        lastErr = e instanceof Error ? e.message : String(e);\n                    }\n                }\n                if (!dicts || !cubeBuffer) {\n                    workerSelf.postMessage({\n                        type: 'NEED_LOCAL_FILES',\n                        reason: lastErr || 'Unable to fetch data files automatically (e.g. opened via file://).',\n                    });\n                    return;\n                }\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                    uris: dicts.uris,\n                    userAgents: dicts.userAgents,\n                });\n            }\n            else if (msg.type === 'INIT_FROM_BUFFERS') {\n                const dicts = msg.dicts;\n                const cubeBuffer = msg.cubeBuffer;\n                engine = new CubeQueryEngine(dicts, cubeBuffer);\n                workerSelf.postMessage({\n                    type: 'INIT_READY',\n                    hours: dicts.hours,\n                    statuses: dicts.statuses,\n                    stats: dicts.stats,\n                    services: dicts.services,\n                    uris: dicts.uris,\n                    userAgents: dicts.userAgents,\n                });\n            }\n            else if (msg.type === 'QUERY') {\n                if (!engine) {\n                    throw new Error('CubeQueryEngine is not initialized yet.');\n                }\n                const result = engine.executeQuery(msg.filter, msg.topNLimit || 150, msg.uriSearch || '', msg.uaSearch || '', msg.refererSearch || '');\n                workerSelf.postMessage({\n                    type: 'QUERY_RESULT',\n                    requestId: msg.requestId,\n                    result,\n                });\n            }\n        }\n        catch (err) {\n            workerSelf.postMessage({\n                type: 'ERROR',\n                error: err instanceof Error ? err.message : String(err),\n            });\n        }\n    };\n}\n";
   const __modules = {};
   const __cache = {};
   function __require(name) {
@@ -550,7 +550,7 @@ function findNearestHourIndexInList(hours, isoHour, preferEnd) {
   __modules["tags"] = function(exports, require, module) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.RefererTagStore = exports.TAG_COLOR_PALETTE = exports.TAG_STORAGE_KEY = void 0;
+exports.RefererTagStore = exports.TAG_COLOR_PALETTE = exports.TAG_STORAGE_SCHEMA_VERSION = exports.TAG_STORAGE_BACKUP_KEY = exports.TAG_STORAGE_KEY = void 0;
 exports.formatRefererDepthLabel = formatRefererDepthLabel;
 exports.normalizeRefererKey = normalizeRefererKey;
 exports.extractCandidateHost = extractCandidateHost;
@@ -563,6 +563,12 @@ exports.buildTagsCsv = buildTagsCsv;
  * Browser localStorage key used to persist user-created Referer tags.
  */
 exports.TAG_STORAGE_KEY = 'iis_log_viewer_referer_tags_v1';
+/**
+ * Backup localStorage key where raw payload is preserved if `TAG_STORAGE_KEY`
+ * ever fails JSON parsing or contains an unrecognized schema during an upgrade.
+ */
+exports.TAG_STORAGE_BACKUP_KEY = 'iis_log_viewer_referer_tags_v1_backup';
+exports.TAG_STORAGE_SCHEMA_VERSION = 2;
 /**
  * Preset dark-UI-friendly color palette for Referer tags.
  */
@@ -797,6 +803,26 @@ class RefererTagStore {
             listener();
         }
     }
+    static sanitizeTag(t, idx) {
+        return {
+            ...t,
+            id: String(t.id || `tag_${Date.now()}_${idx}`),
+            name: String(t.name || '').trim() || `Tag ${idx + 1}`,
+            color: typeof t.color === 'string' && t.color.startsWith('#')
+                ? t.color
+                : exports.TAG_COLOR_PALETTE[idx % exports.TAG_COLOR_PALETTE.length],
+            items: Array.isArray(t.items)
+                ? t.items
+                    .filter((it) => it && typeof it.key === 'string' && it.key.trim().length > 0)
+                    .map((it) => ({
+                    ...it,
+                    key: String(it.key).trim(),
+                    depthAtTagging: typeof it.depthAtTagging === 'number' ? it.depthAtTagging : 3,
+                    addedAt: typeof it.addedAt === 'string' ? it.addedAt : new Date().toISOString(),
+                }))
+                : [],
+        };
+    }
     loadFromStorage() {
         const raw = this.storage.getItem(exports.TAG_STORAGE_KEY);
         if (!raw) {
@@ -805,36 +831,58 @@ class RefererTagStore {
         }
         try {
             const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
-                this.tags = parsed
+            const rawTags = Array.isArray(parsed)
+                ? parsed
+                : parsed && typeof parsed === 'object' && Array.isArray(parsed.tags)
+                    ? parsed.tags
+                    : null;
+            if (rawTags) {
+                this.tags = rawTags
                     .filter((t) => t && typeof t.id === 'string' && typeof t.name === 'string')
-                    .map((t, idx) => ({
-                    id: String(t.id),
-                    name: String(t.name).trim() || `Tag ${idx + 1}`,
-                    color: typeof t.color === 'string' && t.color.startsWith('#')
-                        ? t.color
-                        : exports.TAG_COLOR_PALETTE[idx % exports.TAG_COLOR_PALETTE.length],
-                    items: Array.isArray(t.items)
-                        ? t.items
-                            .filter((it) => it && typeof it.key === 'string' && it.key.trim().length > 0)
-                            .map((it) => ({
-                            key: String(it.key).trim(),
-                            depthAtTagging: typeof it.depthAtTagging === 'number' ? it.depthAtTagging : 3,
-                            addedAt: typeof it.addedAt === 'string' ? it.addedAt : new Date().toISOString(),
-                        }))
-                        : [],
-                }));
+                    .map((t, idx) => RefererTagStore.sanitizeTag(t, idx));
             }
             else {
+                this.storage.setItem(exports.TAG_STORAGE_BACKUP_KEY, raw);
                 this.tags = [];
             }
         }
         catch {
+            this.storage.setItem(exports.TAG_STORAGE_BACKUP_KEY, raw);
             this.tags = [];
         }
     }
     saveToStorage() {
-        this.storage.setItem(exports.TAG_STORAGE_KEY, JSON.stringify(this.tags));
+        const payload = {
+            version: exports.TAG_STORAGE_SCHEMA_VERSION,
+            tags: this.tags,
+        };
+        this.storage.setItem(exports.TAG_STORAGE_KEY, JSON.stringify(payload));
+    }
+    exportJson() {
+        return JSON.stringify({
+            version: exports.TAG_STORAGE_SCHEMA_VERSION,
+            tags: this.tags,
+        }, null, 2);
+    }
+    importJson(jsonString) {
+        const parsed = JSON.parse(jsonString);
+        const rawTags = Array.isArray(parsed)
+            ? parsed
+            : parsed && typeof parsed === 'object' && Array.isArray(parsed.tags)
+                ? parsed.tags
+                : [];
+        if (rawTags.length === 0) {
+            throw new Error('No valid referer tags found in JSON.');
+        }
+        const sanitized = rawTags
+            .filter((t) => t && typeof t.id === 'string' && typeof t.name === 'string')
+            .map((t, idx) => RefererTagStore.sanitizeTag(t, idx));
+        if (sanitized.length === 0) {
+            throw new Error('No valid referer tags found in JSON.');
+        }
+        this.tags = sanitized;
+        this.notifyChange();
+        return sanitized.length;
     }
     getTags() {
         return this.tags.map((t) => ({
@@ -1146,7 +1194,7 @@ function buildTagsCsv(rows) {
   __modules["ruleBuilder"] = function(exports, require, module) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.RewriteRuleStore = exports.UA_CATEGORY_IIS_REGEX = exports.RULE_STORAGE_KEY = void 0;
+exports.RewriteRuleStore = exports.UA_CATEGORY_IIS_REGEX = exports.RULE_STORAGE_SCHEMA_VERSION = exports.RULE_STORAGE_BACKUP_KEY = exports.RULE_STORAGE_KEY = void 0;
 exports.escapeRegexLiteral = escapeRegexLiteral;
 exports.escapeXmlAttr = escapeXmlAttr;
 exports.sanitizeXmlComment = sanitizeXmlComment;
@@ -1174,6 +1222,12 @@ const UA_CATEGORY_LABELS = {
  * Browser localStorage key used to persist user-created IIS URL Rewrite Rule Groups.
  */
 exports.RULE_STORAGE_KEY = 'iis_log_viewer_rewrite_rules_v1';
+/**
+ * Backup localStorage key where raw payload is preserved if `RULE_STORAGE_KEY`
+ * ever fails JSON parsing or contains an unrecognized schema during an upgrade.
+ */
+exports.RULE_STORAGE_BACKUP_KEY = 'iis_log_viewer_rewrite_rules_v1_backup';
+exports.RULE_STORAGE_SCHEMA_VERSION = 2;
 /**
  * Escapes characters that have special meaning in regular expressions.
  */
@@ -1436,7 +1490,7 @@ function buildUserAgentTargetRegex(target) {
     if (target.kind === 'category' && target.category) {
         return exports.UA_CATEGORY_IIS_REGEX[target.category] || escapeRegexLiteral(target.label);
     }
-    const rawLabel = (target.label || '').trim();
+    const rawLabel = (target.raw || target.label || '').trim();
     if (!rawLabel || rawLabel === '-' || rawLabel.toLowerCase() === '(empty / none)') {
         return '^(-|)$';
     }
@@ -1908,11 +1962,21 @@ class RewriteRuleStore {
                 ? parsed
                 : Array.isArray(parsed?.groups)
                     ? parsed.groups
-                    : [];
+                    : null;
+            if (!rawGroups) {
+                this.storage.setItem(exports.RULE_STORAGE_BACKUP_KEY, raw);
+                const initial = RewriteRuleStore.createBlankGroup(1);
+                this.groups = [initial];
+                this.activeGroupId = initial.id;
+                return;
+            }
             const sanitized = rawGroups
                 .filter((g) => g && typeof g.id === 'string' && typeof g.name === 'string')
                 .map((g, idx) => RewriteRuleStore.sanitizeGroup(g, idx + 1));
             if (sanitized.length === 0) {
+                if (rawGroups.length > 0) {
+                    this.storage.setItem(exports.RULE_STORAGE_BACKUP_KEY, raw);
+                }
                 const initial = RewriteRuleStore.createBlankGroup(1);
                 this.groups = [initial];
                 this.activeGroupId = initial.id;
@@ -1925,6 +1989,7 @@ class RewriteRuleStore {
                 : this.groups[0].id;
         }
         catch {
+            this.storage.setItem(exports.RULE_STORAGE_BACKUP_KEY, raw);
             const initial = RewriteRuleStore.createBlankGroup(1);
             this.groups = [initial];
             this.activeGroupId = initial.id;
@@ -1935,6 +2000,7 @@ class RewriteRuleStore {
         const validMode = (m) => m === 'referer' || m === 'origin' || m === 'both' ? m : 'both';
         const validDecision = (d) => (d === 'allow' ? 'allow' : 'block');
         return {
+            ...raw,
             id: String(raw.id || `rule_grp_${Date.now()}_${fallbackNumber}`),
             name: String(raw.name || '').trim() || `Rule ${fallbackNumber}: Traffic Policy`,
             enabled: raw.enabled !== false,
@@ -1945,9 +2011,12 @@ class RewriteRuleStore {
             exemptHealthChecks: raw.exemptHealthChecks !== false,
             services: Array.isArray(raw.services)
                 ? raw.services
-                    .filter((s) => s && typeof s.serviceId === 'number')
+                    .filter((s) => s &&
+                    (typeof s.serviceId === 'number' ||
+                        (typeof s.label === 'string' && s.label.trim().length > 0)))
                     .map((s) => ({
-                    serviceId: Number(s.serviceId),
+                    ...s,
+                    serviceId: typeof s.serviceId === 'number' ? Number(s.serviceId) : -1,
                     label: String(s.label || ''),
                     folder: s.folder ? String(s.folder) : null,
                     serviceName: String(s.serviceName || ''),
@@ -1957,9 +2026,12 @@ class RewriteRuleStore {
                 : [],
             uris: Array.isArray(raw.uris)
                 ? raw.uris
-                    .filter((u) => u && typeof u.uriId === 'number' && typeof u.stem === 'string')
+                    .filter((u) => u &&
+                    typeof u.stem === 'string' &&
+                    u.stem.trim().length > 0)
                     .map((u) => ({
-                    uriId: Number(u.uriId),
+                    ...u,
+                    uriId: typeof u.uriId === 'number' ? Number(u.uriId) : -1,
                     stem: String(u.stem),
                     decision: validDecision(u.decision),
                 }))
@@ -1968,11 +2040,13 @@ class RewriteRuleStore {
                 ? raw.userAgents
                     .filter((ua) => ua && typeof ua.key === 'string')
                     .map((ua) => ({
+                    ...ua,
                     key: String(ua.key),
                     kind: ua.kind === 'category' ? 'category' : 'raw',
                     category: ua.category,
                     uaId: typeof ua.uaId === 'number' ? ua.uaId : undefined,
                     label: String(ua.label || ua.key),
+                    raw: typeof ua.raw === 'string' ? ua.raw : undefined,
                     family: typeof ua.family === 'string' ? ua.family : undefined,
                     decision: validDecision(ua.decision),
                 }))
@@ -1981,6 +2055,7 @@ class RewriteRuleStore {
                 ? raw.referers
                     .filter((r) => r && typeof r.key === 'string' && r.key.trim().length > 0)
                     .map((r) => ({
+                    ...r,
                     key: String(r.key).trim(),
                     decision: validDecision(r.decision),
                     headerMode: r.headerMode ? validMode(r.headerMode) : undefined,
@@ -1988,10 +2063,11 @@ class RewriteRuleStore {
                 : [],
             refererTags: Array.isArray(raw.refererTags)
                 ? raw.refererTags
-                    .filter((rt) => rt && typeof rt.tagId === 'string')
+                    .filter((rt) => rt && (typeof rt.tagId === 'string' || typeof rt.tagName === 'string'))
                     .map((rt) => ({
-                    tagId: String(rt.tagId),
-                    tagName: String(rt.tagName || rt.tagId),
+                    ...rt,
+                    tagId: String(rt.tagId || rt.tagName || ''),
+                    tagName: String(rt.tagName || rt.tagId || ''),
                     decision: validDecision(rt.decision),
                     headerMode: rt.headerMode ? validMode(rt.headerMode) : undefined,
                 }))
@@ -2002,6 +2078,7 @@ class RewriteRuleStore {
     }
     saveToStorage() {
         const payload = {
+            version: exports.RULE_STORAGE_SCHEMA_VERSION,
             activeGroupId: this.activeGroupId,
             groups: this.groups,
         };
@@ -2102,14 +2179,18 @@ class RewriteRuleStore {
         this.notifyChange();
     }
     // --- Service Targets ---
-    getServiceDecision(serviceId, groupId) {
+    getServiceDecision(serviceId, groupId, label) {
         const grp = this.resolveTargetGroup(groupId);
-        const found = grp.services.find((s) => s.serviceId === serviceId);
+        const normLabel = (label || '').trim().toLowerCase();
+        const found = grp.services.find((s) => s.serviceId === serviceId ||
+            (normLabel.length > 0 && s.label.trim().toLowerCase() === normLabel));
         return found ? found.decision : null;
     }
     toggleServiceDecision(target, decision, groupId) {
         const grp = this.resolveTargetGroup(groupId);
-        const idx = grp.services.findIndex((s) => s.serviceId === target.serviceId);
+        const normLabel = (target.label || '').trim().toLowerCase();
+        const idx = grp.services.findIndex((s) => s.serviceId === target.serviceId ||
+            (normLabel.length > 0 && s.label.trim().toLowerCase() === normLabel));
         let result = decision;
         if (idx >= 0) {
             if (grp.services[idx].decision === decision) {
@@ -2117,7 +2198,11 @@ class RewriteRuleStore {
                 result = null;
             }
             else {
-                grp.services[idx].decision = decision;
+                grp.services[idx] = {
+                    ...grp.services[idx],
+                    ...target,
+                    decision,
+                };
             }
         }
         else {
@@ -2127,10 +2212,12 @@ class RewriteRuleStore {
         this.notifyChange();
         return result;
     }
-    removeServiceTarget(serviceId, groupId) {
+    removeServiceTarget(serviceId, groupId, label) {
         const grp = this.resolveTargetGroup(groupId);
+        const normLabel = (label || '').trim().toLowerCase();
         const before = grp.services.length;
-        grp.services = grp.services.filter((s) => s.serviceId !== serviceId);
+        grp.services = grp.services.filter((s) => s.serviceId !== serviceId &&
+            !(normLabel.length > 0 && s.label.trim().toLowerCase() === normLabel));
         if (grp.services.length !== before) {
             grp.updatedAt = new Date().toISOString();
             this.notifyChange();
@@ -2139,14 +2226,18 @@ class RewriteRuleStore {
         return false;
     }
     // --- URI Targets ---
-    getUriDecision(uriId, groupId) {
+    getUriDecision(uriId, groupId, stem) {
         const grp = this.resolveTargetGroup(groupId);
-        const found = grp.uris.find((u) => u.uriId === uriId);
+        const normStem = (stem || '').trim().toLowerCase();
+        const found = grp.uris.find((u) => u.uriId === uriId ||
+            (normStem.length > 0 && u.stem.trim().toLowerCase() === normStem));
         return found ? found.decision : null;
     }
     toggleUriDecision(target, decision, groupId) {
         const grp = this.resolveTargetGroup(groupId);
-        const idx = grp.uris.findIndex((u) => u.uriId === target.uriId);
+        const normStem = (target.stem || '').trim().toLowerCase();
+        const idx = grp.uris.findIndex((u) => u.uriId === target.uriId ||
+            (normStem.length > 0 && u.stem.trim().toLowerCase() === normStem));
         let result = decision;
         if (idx >= 0) {
             if (grp.uris[idx].decision === decision) {
@@ -2154,7 +2245,11 @@ class RewriteRuleStore {
                 result = null;
             }
             else {
-                grp.uris[idx].decision = decision;
+                grp.uris[idx] = {
+                    ...grp.uris[idx],
+                    ...target,
+                    decision,
+                };
             }
         }
         else {
@@ -2164,10 +2259,12 @@ class RewriteRuleStore {
         this.notifyChange();
         return result;
     }
-    removeUriTarget(uriId, groupId) {
+    removeUriTarget(uriId, groupId, stem) {
         const grp = this.resolveTargetGroup(groupId);
+        const normStem = (stem || '').trim().toLowerCase();
         const before = grp.uris.length;
-        grp.uris = grp.uris.filter((u) => u.uriId !== uriId);
+        grp.uris = grp.uris.filter((u) => u.uriId !== uriId &&
+            !(normStem.length > 0 && u.stem.trim().toLowerCase() === normStem));
         if (grp.uris.length !== before) {
             grp.updatedAt = new Date().toISOString();
             this.notifyChange();
@@ -2176,14 +2273,44 @@ class RewriteRuleStore {
         return false;
     }
     // --- User-Agent Targets ---
-    getUserAgentDecision(key, groupId) {
+    getUserAgentDecision(key, groupId, labelOrRaw) {
         const grp = this.resolveTargetGroup(groupId);
-        const found = grp.userAgents.find((ua) => ua.key === key);
+        const normText = (labelOrRaw || '').trim().toLowerCase();
+        const found = grp.userAgents.find((ua) => {
+            if (ua.key === key)
+                return true;
+            if (normText.length > 0 && ua.kind === 'raw') {
+                if (ua.label.trim().toLowerCase() === normText)
+                    return true;
+                if (ua.raw && ua.raw.trim().toLowerCase() === normText)
+                    return true;
+            }
+            return false;
+        });
         return found ? found.decision : null;
     }
     toggleUserAgentDecision(target, decision, groupId) {
         const grp = this.resolveTargetGroup(groupId);
-        const idx = grp.userAgents.findIndex((ua) => ua.key === target.key);
+        const normLabel = (target.label || '').trim().toLowerCase();
+        const normRaw = (target.raw || '').trim().toLowerCase();
+        const idx = grp.userAgents.findIndex((ua) => {
+            if (ua.key === target.key)
+                return true;
+            if (target.kind === 'category' && ua.kind === 'category' && target.category && ua.category === target.category) {
+                return true;
+            }
+            if (target.kind === 'raw' && ua.kind === 'raw') {
+                if (typeof target.uaId === 'number' && ua.uaId === target.uaId)
+                    return true;
+                const candLabel = ua.label.trim().toLowerCase();
+                const candRaw = (ua.raw || '').trim().toLowerCase();
+                if (normRaw.length > 0 && (candRaw === normRaw || candLabel === normRaw))
+                    return true;
+                if (normLabel.length > 0 && (candLabel === normLabel || candRaw === normLabel))
+                    return true;
+            }
+            return false;
+        });
         let result = decision;
         if (idx >= 0) {
             if (grp.userAgents[idx].decision === decision) {
@@ -2191,7 +2318,11 @@ class RewriteRuleStore {
                 result = null;
             }
             else {
-                grp.userAgents[idx].decision = decision;
+                grp.userAgents[idx] = {
+                    ...grp.userAgents[idx],
+                    ...target,
+                    decision,
+                };
             }
         }
         else {
@@ -2201,10 +2332,21 @@ class RewriteRuleStore {
         this.notifyChange();
         return result;
     }
-    removeUserAgentTarget(key, groupId) {
+    removeUserAgentTarget(key, groupId, labelOrRaw) {
         const grp = this.resolveTargetGroup(groupId);
+        const normText = (labelOrRaw || '').trim().toLowerCase();
         const before = grp.userAgents.length;
-        grp.userAgents = grp.userAgents.filter((ua) => ua.key !== key);
+        grp.userAgents = grp.userAgents.filter((ua) => {
+            if (ua.key === key)
+                return false;
+            if (normText.length > 0 && ua.kind === 'raw') {
+                if (ua.label.trim().toLowerCase() === normText)
+                    return false;
+                if (ua.raw && ua.raw.trim().toLowerCase() === normText)
+                    return false;
+            }
+            return true;
+        });
         if (grp.userAgents.length !== before) {
             grp.updatedAt = new Date().toISOString();
             this.notifyChange();
@@ -2269,14 +2411,18 @@ class RewriteRuleStore {
         return false;
     }
     // --- Referer Tag Targets ---
-    getRefererTagDecision(tagId, groupId) {
+    getRefererTagDecision(tagId, groupId, tagName) {
         const grp = this.resolveTargetGroup(groupId);
-        const found = grp.refererTags.find((rt) => rt.tagId === tagId);
+        const normName = (tagName || '').trim().toLowerCase();
+        const found = grp.refererTags.find((rt) => rt.tagId === tagId ||
+            (normName.length > 0 && rt.tagName.trim().toLowerCase() === normName));
         return found ? found.decision : null;
     }
     toggleRefererTagDecision(tag, decision, headerMode, groupId) {
         const grp = this.resolveTargetGroup(groupId);
-        const idx = grp.refererTags.findIndex((rt) => rt.tagId === tag.id);
+        const normName = (tag.name || '').trim().toLowerCase();
+        const idx = grp.refererTags.findIndex((rt) => rt.tagId === tag.id ||
+            (normName.length > 0 && rt.tagName.trim().toLowerCase() === normName));
         let result = decision;
         if (idx >= 0) {
             if (grp.refererTags[idx].decision === decision) {
@@ -2285,6 +2431,7 @@ class RewriteRuleStore {
             }
             else {
                 grp.refererTags[idx].decision = decision;
+                grp.refererTags[idx].tagId = tag.id;
                 grp.refererTags[idx].tagName = tag.name;
                 if (headerMode)
                     grp.refererTags[idx].headerMode = headerMode;
@@ -2311,10 +2458,12 @@ class RewriteRuleStore {
             this.notifyChange();
         }
     }
-    removeRefererTagTarget(tagId, groupId) {
+    removeRefererTagTarget(tagId, groupId, tagName) {
         const grp = this.resolveTargetGroup(groupId);
+        const normName = (tagName || '').trim().toLowerCase();
         const before = grp.refererTags.length;
-        grp.refererTags = grp.refererTags.filter((rt) => rt.tagId !== tagId);
+        grp.refererTags = grp.refererTags.filter((rt) => rt.tagId !== tagId &&
+            !(normName.length > 0 && rt.tagName.trim().toLowerCase() === normName));
         if (grp.refererTags.length !== before) {
             grp.updatedAt = new Date().toISOString();
             this.notifyChange();
@@ -2322,8 +2471,151 @@ class RewriteRuleStore {
         }
         return false;
     }
+    /**
+     * Reconciles stored numeric IDs (`serviceId`, `uriId`, `uaId`, `tagId`) against the
+     * currently loaded dictionary entries and Referer Tags using canonical string keys
+     * (`service.label`, `uri.stem`, `ua.raw` / `ua.display`, `tag.name`).
+     * Ensures rules remain 100% accurate even if dictionaries were rebuilt on another machine
+     * or rules were imported across environments.
+     */
+    reconcileWithDictionaries(lookup) {
+        let updatedServices = 0;
+        let updatedUris = 0;
+        let updatedUserAgents = 0;
+        let updatedRefererTags = 0;
+        const serviceByLabel = new Map();
+        const serviceByTuple = new Map();
+        if (lookup.services) {
+            for (const s of lookup.services) {
+                serviceByLabel.set(s.label.trim().toLowerCase(), s);
+                const tupleKey = `${(s.folder || '').toLowerCase()}|${s.serviceName.toLowerCase()}|${s.serviceType.toLowerCase()}`;
+                serviceByTuple.set(tupleKey, s);
+            }
+        }
+        const uriByStem = new Map();
+        if (lookup.uris) {
+            for (const u of lookup.uris) {
+                uriByStem.set(u.stem.trim().toLowerCase(), u);
+            }
+        }
+        const uaByString = new Map();
+        if (lookup.userAgents) {
+            for (const ua of lookup.userAgents) {
+                if (ua.raw) {
+                    uaByString.set(ua.raw.trim().toLowerCase(), ua);
+                }
+                if (ua.display) {
+                    uaByString.set(ua.display.trim().toLowerCase(), ua);
+                }
+            }
+        }
+        const tagById = new Map();
+        const tagByName = new Map();
+        if (lookup.refererTags) {
+            for (const t of lookup.refererTags) {
+                tagById.set(t.id, t);
+                tagByName.set(t.name.trim().toLowerCase(), t);
+            }
+        }
+        for (const grp of this.groups) {
+            // 1. Reconcile Services
+            if (lookup.services && lookup.services.length > 0) {
+                for (const s of grp.services) {
+                    const tupleKey = `${(s.folder || '').toLowerCase()}|${(s.serviceName || '').toLowerCase()}|${(s.serviceType || '').toLowerCase()}`;
+                    const matched = serviceByLabel.get(s.label.trim().toLowerCase()) ||
+                        serviceByTuple.get(tupleKey);
+                    if (matched) {
+                        if (s.serviceId !== matched.id ||
+                            s.label !== matched.label ||
+                            s.folder !== matched.folder ||
+                            s.serviceName !== matched.serviceName ||
+                            s.serviceType !== matched.serviceType) {
+                            s.serviceId = matched.id;
+                            s.label = matched.label;
+                            s.folder = matched.folder;
+                            s.serviceName = matched.serviceName;
+                            s.serviceType = matched.serviceType;
+                            updatedServices++;
+                        }
+                    }
+                }
+            }
+            // 2. Reconcile URIs
+            if (lookup.uris && lookup.uris.length > 0) {
+                for (const u of grp.uris) {
+                    const matched = uriByStem.get(u.stem.trim().toLowerCase());
+                    if (matched && (u.uriId !== matched.id || u.stem !== matched.stem)) {
+                        u.uriId = matched.id;
+                        u.stem = matched.stem;
+                        updatedUris++;
+                    }
+                }
+            }
+            // 3. Reconcile Raw User-Agents
+            if (lookup.userAgents && lookup.userAgents.length > 0) {
+                for (const ua of grp.userAgents) {
+                    if (ua.kind !== 'raw')
+                        continue;
+                    const rawCandidate = (ua.raw || '').trim().toLowerCase();
+                    const labelCandidate = (ua.label || '').trim().toLowerCase();
+                    const matched = (rawCandidate ? uaByString.get(rawCandidate) : undefined) ||
+                        (labelCandidate ? uaByString.get(labelCandidate) : undefined);
+                    if (matched) {
+                        const expectedKey = `ua:${matched.id}`;
+                        if (ua.uaId !== matched.id ||
+                            ua.key !== expectedKey ||
+                            !ua.raw) {
+                            ua.uaId = matched.id;
+                            ua.key = expectedKey;
+                            ua.raw = matched.raw;
+                            if (!ua.label) {
+                                ua.label = matched.display || matched.raw;
+                            }
+                            if (matched.family && !ua.family) {
+                                ua.family = matched.family;
+                            }
+                            updatedUserAgents++;
+                        }
+                    }
+                }
+            }
+            // 4. Reconcile Referer Tags
+            if (lookup.refererTags && lookup.refererTags.length > 0) {
+                for (const rt of grp.refererTags) {
+                    const byId = tagById.get(rt.tagId);
+                    if (byId) {
+                        if (rt.tagName !== byId.name) {
+                            rt.tagName = byId.name;
+                            updatedRefererTags++;
+                        }
+                    }
+                    else {
+                        const byName = tagByName.get(rt.tagName.trim().toLowerCase());
+                        if (byName && (rt.tagId !== byName.id || rt.tagName !== byName.name)) {
+                            rt.tagId = byName.id;
+                            rt.tagName = byName.name;
+                            updatedRefererTags++;
+                        }
+                    }
+                }
+            }
+        }
+        if (updatedServices > 0 ||
+            updatedUris > 0 ||
+            updatedUserAgents > 0 ||
+            updatedRefererTags > 0) {
+            this.saveToStorage();
+        }
+        return {
+            updatedServices,
+            updatedUris,
+            updatedUserAgents,
+            updatedRefererTags,
+        };
+    }
     exportJson() {
         return JSON.stringify({
+            version: exports.RULE_STORAGE_SCHEMA_VERSION,
             activeGroupId: this.activeGroupId,
             groups: this.groups,
         }, null, 2);
@@ -2665,13 +2957,21 @@ class FacetTablesRenderer {
             ? ruleOptions.activeRuleGroup
             : this.activeRuleGroup;
         const serviceDecisionMap = new Map();
+        const serviceDecisionByLabel = new Map();
         const uriDecisionMap = new Map();
+        const uriDecisionByStem = new Map();
         if (isRuleMode && activeGroup) {
             for (const s of activeGroup.services) {
                 serviceDecisionMap.set(s.serviceId, s.decision);
+                if (s.label) {
+                    serviceDecisionByLabel.set(s.label.trim().toLowerCase(), s.decision);
+                }
             }
             for (const u of activeGroup.uris) {
                 uriDecisionMap.set(u.uriId, u.decision);
+                if (u.stem) {
+                    uriDecisionByStem.set(u.stem.trim().toLowerCase(), u.decision);
+                }
             }
         }
         let maxCount = 1;
@@ -2683,10 +2983,15 @@ class FacetTablesRenderer {
             .map((row) => {
             const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
             const numKey = Number(row.key);
+            const normLabel = (row.label || '').trim().toLowerCase();
             const decision = isRuleMode
                 ? mode === 'service'
-                    ? serviceDecisionMap.get(numKey) ?? null
-                    : uriDecisionMap.get(numKey) ?? null
+                    ? serviceDecisionMap.get(numKey) ??
+                        serviceDecisionByLabel.get(normLabel) ??
+                        null
+                    : uriDecisionMap.get(numKey) ??
+                        uriDecisionByStem.get(normLabel) ??
+                        null
                 : null;
             const ruleRowClass = decision === 'allow'
                 ? 'rule-row-allowed'
@@ -2761,9 +3066,18 @@ class FacetTablesRenderer {
             ? ruleOptions.activeRuleGroup
             : this.activeRuleGroup;
         const uaDecisionByKey = new Map();
+        const uaDecisionByString = new Map();
         if (isRuleMode && activeGroup) {
             for (const ua of activeGroup.userAgents) {
                 uaDecisionByKey.set(ua.key, ua.decision);
+                if (ua.kind === 'raw') {
+                    if (ua.label) {
+                        uaDecisionByString.set(ua.label.trim().toLowerCase(), ua.decision);
+                    }
+                    if (ua.raw) {
+                        uaDecisionByString.set(ua.raw.trim().toLowerCase(), ua.decision);
+                    }
+                }
             }
         }
         let maxCount = 1;
@@ -2815,8 +3129,11 @@ class FacetTablesRenderer {
                     }
                     for (const child of catRow.children) {
                         const chBarW = Math.max(1, Math.round((child.count / maxChild) * 100));
+                        const normChildLabel = (child.label || '').trim().toLowerCase();
                         const childDecision = isRuleMode
-                            ? uaDecisionByKey.get(`ua:${child.key}`) ?? null
+                            ? uaDecisionByKey.get(`ua:${child.key}`) ??
+                                uaDecisionByString.get(normChildLabel) ??
+                                null
                             : null;
                         const childRuleRowClass = childDecision === 'allow'
                             ? 'rule-row-allowed'
@@ -2888,8 +3205,11 @@ class FacetTablesRenderer {
                 .map((row) => {
                 const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
                 const catClass = `ua-cat-${row.category || 'bot_script'}`;
+                const normRowLabel = (row.label || '').trim().toLowerCase();
                 const rawDecision = isRuleMode
-                    ? uaDecisionByKey.get(`ua:${row.key}`) ?? null
+                    ? uaDecisionByKey.get(`ua:${row.key}`) ??
+                        uaDecisionByString.get(normRowLabel) ??
+                        null
                     : null;
                 const rawRuleRowClass = rawDecision === 'allow'
                     ? 'rule-row-allowed'
@@ -3202,6 +3522,9 @@ class LogViewerApp {
         this.hours = [];
         this.servicesById = new Map();
         this.serviceEntriesById = new Map();
+        this.uriEntries = [];
+        this.uaEntries = [];
+        this.uaRawById = new Map();
         this.tagStore = new tags_1.RefererTagStore();
         this.ruleStore = new ruleBuilder_1.RewriteRuleStore();
         this.ruleBuilderMode = false;
@@ -3378,11 +3701,13 @@ class LogViewerApp {
                     this.refreshRuleBuilderUIAndQuery();
                 },
                 onRuleToggleUaRaw: (uaId, label, sublabel, decision) => {
+                    const rawUa = this.uaRawById.get(uaId) || label;
                     this.ruleStore.toggleUserAgentDecision({
                         key: `ua:${uaId}`,
                         kind: 'raw',
                         uaId,
                         label,
+                        raw: rawUa,
                         family: sublabel,
                     }, decision);
                     this.refreshRuleBuilderUIAndQuery();
@@ -3458,10 +3783,25 @@ class LogViewerApp {
             if (msg.type === 'INIT_READY') {
                 this.hours = msg.hours || [];
                 const services = msg.services || [];
+                this.servicesById.clear();
+                this.serviceEntriesById.clear();
                 for (const s of services) {
                     this.servicesById.set(s.id, s.label);
                     this.serviceEntriesById.set(s.id, s);
                 }
+                this.uriEntries = msg.uris || [];
+                this.uaEntries = msg.userAgents || [];
+                this.uaRawById.clear();
+                for (const ua of this.uaEntries) {
+                    this.uaRawById.set(ua.id, ua.raw);
+                }
+                // Reconcile any stored RewriteRuleStore target IDs against the loaded dictionaries & tags
+                this.ruleStore.reconcileWithDictionaries({
+                    services,
+                    uris: this.uriEntries,
+                    userAgents: this.uaEntries,
+                    refererTags: this.tagStore.getTags(),
+                });
                 const stats = msg.stats;
                 this.filter.startHourIdx = 0;
                 this.filter.endHourIdx = Math.max(0, this.hours.length - 1);
@@ -3912,6 +4252,12 @@ class LogViewerApp {
             try {
                 const text = await file.text();
                 this.ruleStore.importJson(text);
+                this.ruleStore.reconcileWithDictionaries({
+                    services: Array.from(this.serviceEntriesById.values()),
+                    uris: this.uriEntries,
+                    userAgents: this.uaEntries,
+                    refererTags: this.tagStore.getTags(),
+                });
                 importJsonInput.value = '';
                 this.refreshRuleBuilderUIAndQuery();
             }
@@ -4054,6 +4400,16 @@ class LogViewerApp {
             ]);
             parsed.filter.selectedRefererKeys = Array.from(mergedRefs);
         }
+        // Bounds-check numeric dictionary IDs in URL hash so out-of-range IDs never break queries
+        if (this.serviceEntriesById.size > 0) {
+            parsed.filter.selectedServiceIds = (parsed.filter.selectedServiceIds || []).filter((id) => this.serviceEntriesById.has(id));
+        }
+        if (this.uriEntries.length > 0) {
+            parsed.filter.selectedUriIds = (parsed.filter.selectedUriIds || []).filter((id) => Number.isInteger(id) && id >= 0 && id < this.uriEntries.length);
+        }
+        if (this.uaEntries.length > 0) {
+            parsed.filter.selectedUaIds = (parsed.filter.selectedUaIds || []).filter((id) => Number.isInteger(id) && id >= 0 && id < this.uaEntries.length);
+        }
         this.filter = {
             ...parsed.filter,
             displayTimeZone: this.getEffectiveTimeZone(),
@@ -4146,6 +4502,9 @@ class LogViewerApp {
     }
     refreshTagStateAndUI() {
         this.syncTagFilterState();
+        this.ruleStore.reconcileWithDictionaries({
+            refererTags: this.tagStore.getTags(),
+        });
         this.renderTagFilterBar();
         this.renderTagsModal();
         this.triggerQuery();

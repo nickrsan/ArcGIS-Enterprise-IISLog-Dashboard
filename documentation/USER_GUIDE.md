@@ -7,11 +7,11 @@ The **ArcGIS Enterprise IIS Log Traffic Explorer** allows you to interactively t
 
 ## Starting the Application
 
-1. **Preprocess Logs (first run or when new daily logs are added to `logs/`)**:
+1. **Preprocess Logs (first run or when older or newer daily logs are added to `logs/`)**:
    ```powershell
    npm run preprocess
    ```
-   *Note: Daily intermediate summaries are cached in `data/cache/`. Re-running `npm run preprocess` only parses new or modified log files.*
+   *Note: Daily intermediate summaries are cached in `data/cache/`, and a persistent build-cache ID registry (`data/cache/id-registry.json`) locks in all assigned Service, URI, User-Agent, and Referer IDs so adding older historical log files (e.g., `u_ex260801.log`) or newer log files never shifts existing IDs, saved browser rules/tags, or `#...` share links.*
 
 2. **Start the Web Viewer Server**:
    ```powershell

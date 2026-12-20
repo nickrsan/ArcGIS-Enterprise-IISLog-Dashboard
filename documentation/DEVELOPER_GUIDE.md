@@ -7,6 +7,7 @@ The system uses a **Hybrid Client Binary Cube + On-Demand Raw Log API** architec
    - Streams `logs/u_ex*.log` using `fs.createReadStream` and `readline`.
    - Strips query parameters (`cs-uri-query`) during cube aggregation and normalizes dynamic `arcgisoutput` UUID filenames and tile pyramid coordinates.
    - Caches daily intermediate aggregations in `data/cache/u_exYYMMDD.log.json` keyed by file size and `mtimeMs`.
+   - Maintains a persistent build-cache ID registry (`data/cache/id-registry.json`, seeded from `data/dictionaries.json` on first run and never sent to the client) via `loadOrSeedIdRegistry` and `saveIdRegistry` so `serviceId`, `uriId`, `uaId`, and `refererId` remain permanently invariant even when older historical log files (`u_ex260801.log`) are prepended.
    - Merges daily caches into `data/dictionaries.json` and a columnar binary hourly tuple cube `data/cube.bin`.
 
 2. **Web Worker Query Engine (`src/client/worker.ts`)**:
@@ -90,6 +91,9 @@ The system uses a **Hybrid Client Binary Cube + On-Demand Raw Log API** architec
   - Supports `RefererHeaderMode`: `'referer'`, `'origin'`, or `'both'`. When enforcing an allowlist with `'both'`, uses De Morgan's Law (`logicalGrouping="MatchAll"` with `negate="true"` on both `{HTTP_REFERER}` and `{HTTP_ORIGIN}`) so requests matching *either* header are allowed through without requiring nested condition groups.
 - **Worker Traffic Impact Simulation (`CubeQueryEngine.evaluateRuleGroupsImpact` & `compileRuleGroups`)**:
   - Precomputes `Uint8Array` bitmasks for each enabled `RewriteRuleGroup` over `dictionaries.uris`, `dictionaries.userAgents`, and `dictionaries.referers` and evaluates them during the hourly tuple scan to return `RuleImpactSummary` (`blockedRequests`, `blockedBytes`, `blockedPercent`, `allowedRequests`, `allowedBytes`, and `byGroupId`).
+- **Canonical Key Self-Healing & Backup-Safe `localStorage` (`reconcileWithDictionaries`, `RULE_STORAGE_BACKUP_KEY`, `TAG_STORAGE_BACKUP_KEY`)**:
+  - `RewriteRuleStore.reconcileWithDictionaries(lookup)` reconciles stored `serviceId`, `uriId`, `uaId` (`key: "ua:<id>"`), and `tagId` values against the loaded `dictionaries.json` and `RefererTagStore` by canonical strings (`service.label`, `uri.stem`, `ua.raw` / `ua.display`, `tag.name`).
+  - `RefererTagStore` and `RewriteRuleStore` wrap payloads in a `version: 2` envelope (backward-compatible with `v1` and unversioned arrays) and copy any unparseable payload to `iis_log_viewer_referer_tags_v1_backup` / `iis_log_viewer_rewrite_rules_v1_backup` before recovery.
 
 ---
 

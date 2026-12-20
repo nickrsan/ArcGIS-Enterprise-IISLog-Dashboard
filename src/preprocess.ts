@@ -6,6 +6,7 @@ import {
   CUBE_MAGIC,
   CUBE_VERSION,
   DictionariesPayload,
+  PersistentIdRegistry,
   RefererEntry,
   ServiceEntry,
   UriEntry,
@@ -15,7 +16,7 @@ import { classifyUri } from './classifiers/uriClassifier';
 import { classifyUserAgent } from './classifiers/uaClassifier';
 import { parseReferer } from './classifiers/refererParser';
 
-interface DailyTupleRecord {
+export interface DailyTupleRecord {
   h: number;      // hour index within day or ISO hour index in local table
   u: number;      // local uri index
   a: number;      // local ua index
@@ -26,7 +27,7 @@ interface DailyTupleRecord {
   t: number;      // total time-taken (ms)
 }
 
-interface DailyCachePayload {
+export interface DailyCachePayload {
   version: number;
   fileName: string;
   fileSize: number;
@@ -40,6 +41,142 @@ interface DailyCachePayload {
 }
 
 const DAILY_CACHE_VERSION = 1;
+const ID_REGISTRY_VERSION = 1;
+export const ID_REGISTRY_FILENAME = 'id-registry.json';
+
+function parseServiceLabelToEntry(id: number, label: string): ServiceEntry {
+  const trimmed = (label || '').trim() || '[System] -';
+  if (trimmed.startsWith('[System]')) {
+    const sysName = trimmed.slice('[System]'.length).trim() || '-';
+    return {
+      id,
+      label: trimmed,
+      folder: null,
+      serviceName: sysName,
+      serviceType: 'System',
+    };
+  }
+  const typeMatch = trimmed.match(/^(.*)\s+\(([^()]+)\)$/);
+  if (typeMatch) {
+    const fullService = typeMatch[1].trim();
+    const serviceType = typeMatch[2].trim();
+    const slashIdx = fullService.lastIndexOf('/');
+    if (slashIdx > 0) {
+      return {
+        id,
+        label: trimmed,
+        folder: fullService.slice(0, slashIdx),
+        serviceName: fullService.slice(slashIdx + 1),
+        serviceType,
+      };
+    }
+    return {
+      id,
+      label: trimmed,
+      folder: null,
+      serviceName: fullService,
+      serviceType,
+    };
+  }
+  return {
+    id,
+    label: trimmed,
+    folder: null,
+    serviceName: trimmed,
+    serviceType: 'MapServer',
+  };
+}
+
+/**
+ * Loads the persistent build-cache ID registry from `data/cache/id-registry.json`.
+ * If `id-registry.json` does not exist yet, checks whether `data/dictionaries.json`
+ * already exists and seeds all current `services`, `uris`, `userAgents`, and `referers`
+ * in their exact `0..N-1` index order so existing browser localStorage and share links
+ * remain 100% locked in.
+ */
+export function loadOrSeedIdRegistry(cacheDir: string, dataDir: string): PersistentIdRegistry {
+  const registryPath = path.join(cacheDir, ID_REGISTRY_FILENAME);
+  if (fs.existsSync(registryPath)) {
+    try {
+      const raw = fs.readFileSync(registryPath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistentIdRegistry>;
+      if (
+        Array.isArray(parsed.services) &&
+        Array.isArray(parsed.uris) &&
+        Array.isArray(parsed.userAgents) &&
+        Array.isArray(parsed.referers)
+      ) {
+        return {
+          version: typeof parsed.version === 'number' ? parsed.version : ID_REGISTRY_VERSION,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+          services: parsed.services.map((s) => String(s)),
+          uris: parsed.uris.map((u) => String(u)),
+          userAgents: parsed.userAgents.map((a) => String(a)),
+          referers: parsed.referers.map((r) => String(r)),
+        };
+      }
+    } catch {
+      // Fall through to seed from dictionaries.json if registry is unreadable
+    }
+  }
+
+  const dictPath = path.join(dataDir, 'dictionaries.json');
+  if (fs.existsSync(dictPath)) {
+    try {
+      const rawDict = fs.readFileSync(dictPath, 'utf8');
+      const parsedDict = JSON.parse(rawDict) as Partial<DictionariesPayload>;
+      const seeded: PersistentIdRegistry = {
+        version: ID_REGISTRY_VERSION,
+        updatedAt: new Date().toISOString(),
+        services: Array.isArray(parsedDict.services)
+          ? parsedDict.services.map((s) => String(s.label))
+          : [],
+        uris: Array.isArray(parsedDict.uris)
+          ? parsedDict.uris.map((u) => String(u.stem))
+          : [],
+        userAgents: Array.isArray(parsedDict.userAgents)
+          ? parsedDict.userAgents.map((a) => String(a.raw))
+          : [],
+        referers: Array.isArray(parsedDict.referers)
+          ? parsedDict.referers.map((r) => String(r.raw))
+          : [],
+      };
+      saveIdRegistry(cacheDir, seeded);
+      console.log(
+        `[Preprocess] Seeded persistent ID registry from ${dictPath} (${seeded.services.length.toLocaleString()} services, ${seeded.uris.length.toLocaleString()} URIs, ${seeded.userAgents.length.toLocaleString()} UAs, ${seeded.referers.length.toLocaleString()} referers)`
+      );
+      return seeded;
+    } catch {
+      // Fall through to empty registry
+    }
+  }
+
+  return {
+    version: ID_REGISTRY_VERSION,
+    updatedAt: new Date().toISOString(),
+    services: [],
+    uris: [],
+    userAgents: [],
+    referers: [],
+  };
+}
+
+/**
+ * Persists the updated `PersistentIdRegistry` to `data/cache/id-registry.json`.
+ */
+export function saveIdRegistry(cacheDir: string, registry: PersistentIdRegistry): void {
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const registryPath = path.join(cacheDir, ID_REGISTRY_FILENAME);
+  const payload: PersistentIdRegistry = {
+    version: ID_REGISTRY_VERSION,
+    updatedAt: new Date().toISOString(),
+    services: registry.services,
+    uris: registry.uris,
+    userAgents: registry.userAgents,
+    referers: registry.referers,
+  };
+  fs.writeFileSync(registryPath, JSON.stringify(payload));
+}
 
 export async function runPreprocess(projectRoot: string = process.cwd()): Promise<void> {
   const startTime = Date.now();
@@ -252,10 +389,12 @@ async function parseSingleLogFile(
   };
 }
 
-async function mergeDailyCaches(logFiles: string[], cacheDir: string, dataDir: string): Promise<void> {
+export async function mergeDailyCaches(logFiles: string[], cacheDir: string, dataDir: string): Promise<void> {
   const dailySummaries: DailyCachePayload[] = [];
   const allHoursSet = new Set<string>();
   const allStatusesSet = new Set<number>();
+
+  const idRegistry = loadOrSeedIdRegistry(cacheDir, dataDir);
 
   const globalServices: ServiceEntry[] = [];
   const serviceLabelToId = new Map<string, number>();
@@ -268,6 +407,93 @@ async function mergeDailyCaches(logFiles: string[], cacheDir: string, dataDir: s
 
   const globalReferers: RefererEntry[] = [];
   const refererRawToId = new Map<string, number>();
+
+  // 1. Pre-populate globalServices from idRegistry in permanent index order 0..N-1
+  for (let i = 0; i < idRegistry.services.length; i++) {
+    const label = idRegistry.services[i];
+    if (!serviceLabelToId.has(label)) {
+      const sid = globalServices.length;
+      globalServices.push(parseServiceLabelToEntry(sid, label));
+      serviceLabelToId.set(label, sid);
+    }
+  }
+
+  // 2. Pre-populate globalUris from idRegistry in permanent index order 0..N-1
+  //    (re-running classifyUri so classifier metadata updates in place while keeping uriId fixed)
+  for (let i = 0; i < idRegistry.uris.length; i++) {
+    const stem = idRegistry.uris[i];
+    if (!uriStemToId.has(stem)) {
+      const classified = classifyUri(stem);
+      let serviceId = serviceLabelToId.get(classified.serviceLabel);
+      if (serviceId === undefined) {
+        serviceId = globalServices.length;
+        globalServices.push({
+          id: serviceId,
+          label: classified.serviceLabel,
+          folder: classified.folder,
+          serviceName: classified.serviceName,
+          serviceType: classified.serviceType,
+        });
+        serviceLabelToId.set(classified.serviceLabel, serviceId);
+      } else {
+        globalServices[serviceId] = {
+          id: serviceId,
+          label: classified.serviceLabel,
+          folder: classified.folder,
+          serviceName: classified.serviceName,
+          serviceType: classified.serviceType,
+        };
+      }
+
+      const uriId = globalUris.length;
+      globalUris.push({
+        id: uriId,
+        stem: classified.normalizedStem,
+        serviceId,
+        operation: classified.operation,
+        isHealthProbe: classified.isHealthProbe,
+      });
+      uriStemToId.set(stem, uriId);
+      if (classified.normalizedStem !== stem && !uriStemToId.has(classified.normalizedStem)) {
+        uriStemToId.set(classified.normalizedStem, uriId);
+      }
+    }
+  }
+
+  // 3. Pre-populate globalUserAgents from idRegistry in permanent index order 0..N-1
+  for (let i = 0; i < idRegistry.userAgents.length; i++) {
+    const rawUa = idRegistry.userAgents[i];
+    if (!uaRawToId.has(rawUa)) {
+      const classified = classifyUserAgent(rawUa);
+      const uaId = globalUserAgents.length;
+      globalUserAgents.push({
+        id: uaId,
+        raw: classified.raw,
+        display: classified.display,
+        category: classified.category,
+        family: classified.family,
+        isHealthProbe: classified.isHealthProbe,
+      });
+      uaRawToId.set(rawUa, uaId);
+    }
+  }
+
+  // 4. Pre-populate globalReferers from idRegistry in permanent index order 0..N-1
+  for (let i = 0; i < idRegistry.referers.length; i++) {
+    const rawRef = idRegistry.referers[i];
+    if (!refererRawToId.has(rawRef)) {
+      const parsed = parseReferer(rawRef);
+      const refId = globalReferers.length;
+      globalReferers.push({
+        id: refId,
+        raw: parsed.raw,
+        host: parsed.host,
+        revLabels: parsed.revLabels,
+        isIpOrSpecial: parsed.isIpOrSpecial,
+      });
+      refererRawToId.set(rawRef, refId);
+    }
+  }
 
   for (const fileName of logFiles) {
     const cachePath = path.join(cacheDir, `${fileName}.json`);
@@ -294,14 +520,18 @@ async function mergeDailyCaches(logFiles: string[], cacheDir: string, dataDir: s
           serviceLabelToId.set(classified.serviceLabel, serviceId);
         }
 
-        const uriId = globalUris.length;
-        globalUris.push({
-          id: uriId,
-          stem: classified.normalizedStem,
-          serviceId,
-          operation: classified.operation,
-          isHealthProbe: classified.isHealthProbe,
-        });
+        let uriId = uriStemToId.get(classified.normalizedStem);
+        if (uriId === undefined) {
+          uriId = globalUris.length;
+          globalUris.push({
+            id: uriId,
+            stem: classified.normalizedStem,
+            serviceId,
+            operation: classified.operation,
+            isHealthProbe: classified.isHealthProbe,
+          });
+          uriStemToId.set(classified.normalizedStem, uriId);
+        }
         uriStemToId.set(normStem, uriId);
       }
     }
@@ -341,6 +571,16 @@ async function mergeDailyCaches(logFiles: string[], cacheDir: string, dataDir: s
       allStatusesSet.add(tup.s);
     }
   }
+
+  // Persist the updated ID registry to data/cache/id-registry.json (server build cache only)
+  saveIdRegistry(cacheDir, {
+    version: ID_REGISTRY_VERSION,
+    updatedAt: new Date().toISOString(),
+    services: globalServices.map((s) => s.label),
+    uris: globalUris.map((u) => u.stem),
+    userAgents: globalUserAgents.map((a) => a.raw),
+    referers: globalReferers.map((r) => r.raw),
+  });
 
   // Build continuous sorted hourly timeline from minHour to maxHour
   const observedHours = Array.from(allHoursSet).sort();

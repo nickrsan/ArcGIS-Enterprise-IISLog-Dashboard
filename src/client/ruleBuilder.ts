@@ -31,6 +31,34 @@ const UA_CATEGORY_LABELS: Record<UACategory, string> = {
 export const RULE_STORAGE_KEY = 'iis_log_viewer_rewrite_rules_v1';
 
 /**
+ * Backup localStorage key where raw payload is preserved if `RULE_STORAGE_KEY`
+ * ever fails JSON parsing or contains an unrecognized schema during an upgrade.
+ */
+export const RULE_STORAGE_BACKUP_KEY = 'iis_log_viewer_rewrite_rules_v1_backup';
+
+export const RULE_STORAGE_SCHEMA_VERSION = 2;
+
+export interface DictionaryLookupMaps {
+  services?: ReadonlyArray<{
+    id: number;
+    label: string;
+    folder: string | null;
+    serviceName: string;
+    serviceType: string;
+  }>;
+  uris?: ReadonlyArray<{ id: number; stem: string }>;
+  userAgents?: ReadonlyArray<{ id: number; raw: string; display: string; family?: string }>;
+  refererTags?: ReadonlyArray<{ id: string; name: string }>;
+}
+
+export interface ReconcileResult {
+  updatedServices: number;
+  updatedUris: number;
+  updatedUserAgents: number;
+  updatedRefererTags: number;
+}
+
+/**
  * Escapes characters that have special meaning in regular expressions.
  */
 export function escapeRegexLiteral(text: string): string {
@@ -361,7 +389,7 @@ export function buildUserAgentTargetRegex(target: RuleTargetUserAgent): string {
   if (target.kind === 'category' && target.category) {
     return UA_CATEGORY_IIS_REGEX[target.category] || escapeRegexLiteral(target.label);
   }
-  const rawLabel = (target.label || '').trim();
+  const rawLabel = (target.raw || target.label || '').trim();
   if (!rawLabel || rawLabel === '-' || rawLabel.toLowerCase() === '(empty / none)') {
     return '^(-|)$';
   }
@@ -866,6 +894,7 @@ export function generatePolicySummaryMarkdown(
  * Persisted state container for `RewriteRuleStore`.
  */
 interface PersistedRuleStorePayload {
+  version?: number;
   activeGroupId: string;
   groups: RewriteRuleGroup[];
 }
@@ -960,13 +989,24 @@ export class RewriteRuleStore {
         ? parsed
         : Array.isArray(parsed?.groups)
           ? parsed.groups
-          : [];
+          : null;
+
+      if (!rawGroups) {
+        this.storage.setItem(RULE_STORAGE_BACKUP_KEY, raw);
+        const initial = RewriteRuleStore.createBlankGroup(1);
+        this.groups = [initial];
+        this.activeGroupId = initial.id;
+        return;
+      }
 
       const sanitized = rawGroups
         .filter((g) => g && typeof g.id === 'string' && typeof g.name === 'string')
         .map((g, idx) => RewriteRuleStore.sanitizeGroup(g, idx + 1));
 
       if (sanitized.length === 0) {
+        if (rawGroups.length > 0) {
+          this.storage.setItem(RULE_STORAGE_BACKUP_KEY, raw);
+        }
         const initial = RewriteRuleStore.createBlankGroup(1);
         this.groups = [initial];
         this.activeGroupId = initial.id;
@@ -980,6 +1020,7 @@ export class RewriteRuleStore {
         ? requestedActive
         : this.groups[0].id;
     } catch {
+      this.storage.setItem(RULE_STORAGE_BACKUP_KEY, raw);
       const initial = RewriteRuleStore.createBlankGroup(1);
       this.groups = [initial];
       this.activeGroupId = initial.id;
@@ -996,6 +1037,7 @@ export class RewriteRuleStore {
     const validDecision = (d: unknown): RuleDecision => (d === 'allow' ? 'allow' : 'block');
 
     return {
+      ...raw,
       id: String(raw.id || `rule_grp_${Date.now()}_${fallbackNumber}`),
       name: String(raw.name || '').trim() || `Rule ${fallbackNumber}: Traffic Policy`,
       enabled: raw.enabled !== false,
@@ -1006,9 +1048,15 @@ export class RewriteRuleStore {
       exemptHealthChecks: raw.exemptHealthChecks !== false,
       services: Array.isArray(raw.services)
         ? raw.services
-            .filter((s) => s && typeof s.serviceId === 'number')
+            .filter(
+              (s) =>
+                s &&
+                (typeof s.serviceId === 'number' ||
+                  (typeof s.label === 'string' && s.label.trim().length > 0))
+            )
             .map((s) => ({
-              serviceId: Number(s.serviceId),
+              ...s,
+              serviceId: typeof s.serviceId === 'number' ? Number(s.serviceId) : -1,
               label: String(s.label || ''),
               folder: s.folder ? String(s.folder) : null,
               serviceName: String(s.serviceName || ''),
@@ -1018,9 +1066,15 @@ export class RewriteRuleStore {
         : [],
       uris: Array.isArray(raw.uris)
         ? raw.uris
-            .filter((u) => u && typeof u.uriId === 'number' && typeof u.stem === 'string')
+            .filter(
+              (u) =>
+                u &&
+                typeof u.stem === 'string' &&
+                u.stem.trim().length > 0
+            )
             .map((u) => ({
-              uriId: Number(u.uriId),
+              ...u,
+              uriId: typeof u.uriId === 'number' ? Number(u.uriId) : -1,
               stem: String(u.stem),
               decision: validDecision(u.decision),
             }))
@@ -1029,11 +1083,13 @@ export class RewriteRuleStore {
         ? raw.userAgents
             .filter((ua) => ua && typeof ua.key === 'string')
             .map((ua) => ({
+              ...ua,
               key: String(ua.key),
               kind: ua.kind === 'category' ? 'category' : 'raw',
               category: ua.category,
               uaId: typeof ua.uaId === 'number' ? ua.uaId : undefined,
               label: String(ua.label || ua.key),
+              raw: typeof ua.raw === 'string' ? ua.raw : undefined,
               family: typeof ua.family === 'string' ? ua.family : undefined,
               decision: validDecision(ua.decision),
             }))
@@ -1042,6 +1098,7 @@ export class RewriteRuleStore {
         ? raw.referers
             .filter((r) => r && typeof r.key === 'string' && r.key.trim().length > 0)
             .map((r) => ({
+              ...r,
               key: String(r.key).trim(),
               decision: validDecision(r.decision),
               headerMode: r.headerMode ? validMode(r.headerMode) : undefined,
@@ -1049,10 +1106,11 @@ export class RewriteRuleStore {
         : [],
       refererTags: Array.isArray(raw.refererTags)
         ? raw.refererTags
-            .filter((rt) => rt && typeof rt.tagId === 'string')
+            .filter((rt) => rt && (typeof rt.tagId === 'string' || typeof rt.tagName === 'string'))
             .map((rt) => ({
-              tagId: String(rt.tagId),
-              tagName: String(rt.tagName || rt.tagId),
+              ...rt,
+              tagId: String(rt.tagId || rt.tagName || ''),
+              tagName: String(rt.tagName || rt.tagId || ''),
               decision: validDecision(rt.decision),
               headerMode: rt.headerMode ? validMode(rt.headerMode) : undefined,
             }))
@@ -1064,6 +1122,7 @@ export class RewriteRuleStore {
 
   public saveToStorage(): void {
     const payload: PersistedRuleStorePayload = {
+      version: RULE_STORAGE_SCHEMA_VERSION,
       activeGroupId: this.activeGroupId,
       groups: this.groups,
     };
@@ -1188,9 +1247,14 @@ export class RewriteRuleStore {
   }
 
   // --- Service Targets ---
-  public getServiceDecision(serviceId: number, groupId?: string): RuleDecision | null {
+  public getServiceDecision(serviceId: number, groupId?: string, label?: string): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const found = grp.services.find((s) => s.serviceId === serviceId);
+    const normLabel = (label || '').trim().toLowerCase();
+    const found = grp.services.find(
+      (s) =>
+        s.serviceId === serviceId ||
+        (normLabel.length > 0 && s.label.trim().toLowerCase() === normLabel)
+    );
     return found ? found.decision : null;
   }
 
@@ -1200,14 +1264,23 @@ export class RewriteRuleStore {
     groupId?: string
   ): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const idx = grp.services.findIndex((s) => s.serviceId === target.serviceId);
+    const normLabel = (target.label || '').trim().toLowerCase();
+    const idx = grp.services.findIndex(
+      (s) =>
+        s.serviceId === target.serviceId ||
+        (normLabel.length > 0 && s.label.trim().toLowerCase() === normLabel)
+    );
     let result: RuleDecision | null = decision;
     if (idx >= 0) {
       if (grp.services[idx].decision === decision) {
         grp.services.splice(idx, 1);
         result = null;
       } else {
-        grp.services[idx].decision = decision;
+        grp.services[idx] = {
+          ...grp.services[idx],
+          ...target,
+          decision,
+        };
       }
     } else {
       grp.services.push({ ...target, decision });
@@ -1217,10 +1290,15 @@ export class RewriteRuleStore {
     return result;
   }
 
-  public removeServiceTarget(serviceId: number, groupId?: string): boolean {
+  public removeServiceTarget(serviceId: number, groupId?: string, label?: string): boolean {
     const grp = this.resolveTargetGroup(groupId);
+    const normLabel = (label || '').trim().toLowerCase();
     const before = grp.services.length;
-    grp.services = grp.services.filter((s) => s.serviceId !== serviceId);
+    grp.services = grp.services.filter(
+      (s) =>
+        s.serviceId !== serviceId &&
+        !(normLabel.length > 0 && s.label.trim().toLowerCase() === normLabel)
+    );
     if (grp.services.length !== before) {
       grp.updatedAt = new Date().toISOString();
       this.notifyChange();
@@ -1230,9 +1308,14 @@ export class RewriteRuleStore {
   }
 
   // --- URI Targets ---
-  public getUriDecision(uriId: number, groupId?: string): RuleDecision | null {
+  public getUriDecision(uriId: number, groupId?: string, stem?: string): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const found = grp.uris.find((u) => u.uriId === uriId);
+    const normStem = (stem || '').trim().toLowerCase();
+    const found = grp.uris.find(
+      (u) =>
+        u.uriId === uriId ||
+        (normStem.length > 0 && u.stem.trim().toLowerCase() === normStem)
+    );
     return found ? found.decision : null;
   }
 
@@ -1242,14 +1325,23 @@ export class RewriteRuleStore {
     groupId?: string
   ): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const idx = grp.uris.findIndex((u) => u.uriId === target.uriId);
+    const normStem = (target.stem || '').trim().toLowerCase();
+    const idx = grp.uris.findIndex(
+      (u) =>
+        u.uriId === target.uriId ||
+        (normStem.length > 0 && u.stem.trim().toLowerCase() === normStem)
+    );
     let result: RuleDecision | null = decision;
     if (idx >= 0) {
       if (grp.uris[idx].decision === decision) {
         grp.uris.splice(idx, 1);
         result = null;
       } else {
-        grp.uris[idx].decision = decision;
+        grp.uris[idx] = {
+          ...grp.uris[idx],
+          ...target,
+          decision,
+        };
       }
     } else {
       grp.uris.push({ ...target, decision });
@@ -1259,10 +1351,15 @@ export class RewriteRuleStore {
     return result;
   }
 
-  public removeUriTarget(uriId: number, groupId?: string): boolean {
+  public removeUriTarget(uriId: number, groupId?: string, stem?: string): boolean {
     const grp = this.resolveTargetGroup(groupId);
+    const normStem = (stem || '').trim().toLowerCase();
     const before = grp.uris.length;
-    grp.uris = grp.uris.filter((u) => u.uriId !== uriId);
+    grp.uris = grp.uris.filter(
+      (u) =>
+        u.uriId !== uriId &&
+        !(normStem.length > 0 && u.stem.trim().toLowerCase() === normStem)
+    );
     if (grp.uris.length !== before) {
       grp.updatedAt = new Date().toISOString();
       this.notifyChange();
@@ -1272,9 +1369,21 @@ export class RewriteRuleStore {
   }
 
   // --- User-Agent Targets ---
-  public getUserAgentDecision(key: string, groupId?: string): RuleDecision | null {
+  public getUserAgentDecision(
+    key: string,
+    groupId?: string,
+    labelOrRaw?: string
+  ): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const found = grp.userAgents.find((ua) => ua.key === key);
+    const normText = (labelOrRaw || '').trim().toLowerCase();
+    const found = grp.userAgents.find((ua) => {
+      if (ua.key === key) return true;
+      if (normText.length > 0 && ua.kind === 'raw') {
+        if (ua.label.trim().toLowerCase() === normText) return true;
+        if (ua.raw && ua.raw.trim().toLowerCase() === normText) return true;
+      }
+      return false;
+    });
     return found ? found.decision : null;
   }
 
@@ -1284,14 +1393,33 @@ export class RewriteRuleStore {
     groupId?: string
   ): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const idx = grp.userAgents.findIndex((ua) => ua.key === target.key);
+    const normLabel = (target.label || '').trim().toLowerCase();
+    const normRaw = (target.raw || '').trim().toLowerCase();
+    const idx = grp.userAgents.findIndex((ua) => {
+      if (ua.key === target.key) return true;
+      if (target.kind === 'category' && ua.kind === 'category' && target.category && ua.category === target.category) {
+        return true;
+      }
+      if (target.kind === 'raw' && ua.kind === 'raw') {
+        if (typeof target.uaId === 'number' && ua.uaId === target.uaId) return true;
+        const candLabel = ua.label.trim().toLowerCase();
+        const candRaw = (ua.raw || '').trim().toLowerCase();
+        if (normRaw.length > 0 && (candRaw === normRaw || candLabel === normRaw)) return true;
+        if (normLabel.length > 0 && (candLabel === normLabel || candRaw === normLabel)) return true;
+      }
+      return false;
+    });
     let result: RuleDecision | null = decision;
     if (idx >= 0) {
       if (grp.userAgents[idx].decision === decision) {
         grp.userAgents.splice(idx, 1);
         result = null;
       } else {
-        grp.userAgents[idx].decision = decision;
+        grp.userAgents[idx] = {
+          ...grp.userAgents[idx],
+          ...target,
+          decision,
+        };
       }
     } else {
       grp.userAgents.push({ ...target, decision });
@@ -1301,10 +1429,18 @@ export class RewriteRuleStore {
     return result;
   }
 
-  public removeUserAgentTarget(key: string, groupId?: string): boolean {
+  public removeUserAgentTarget(key: string, groupId?: string, labelOrRaw?: string): boolean {
     const grp = this.resolveTargetGroup(groupId);
+    const normText = (labelOrRaw || '').trim().toLowerCase();
     const before = grp.userAgents.length;
-    grp.userAgents = grp.userAgents.filter((ua) => ua.key !== key);
+    grp.userAgents = grp.userAgents.filter((ua) => {
+      if (ua.key === key) return false;
+      if (normText.length > 0 && ua.kind === 'raw') {
+        if (ua.label.trim().toLowerCase() === normText) return false;
+        if (ua.raw && ua.raw.trim().toLowerCase() === normText) return false;
+      }
+      return true;
+    });
     if (grp.userAgents.length !== before) {
       grp.updatedAt = new Date().toISOString();
       this.notifyChange();
@@ -1380,9 +1516,18 @@ export class RewriteRuleStore {
   }
 
   // --- Referer Tag Targets ---
-  public getRefererTagDecision(tagId: string, groupId?: string): RuleDecision | null {
+  public getRefererTagDecision(
+    tagId: string,
+    groupId?: string,
+    tagName?: string
+  ): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const found = grp.refererTags.find((rt) => rt.tagId === tagId);
+    const normName = (tagName || '').trim().toLowerCase();
+    const found = grp.refererTags.find(
+      (rt) =>
+        rt.tagId === tagId ||
+        (normName.length > 0 && rt.tagName.trim().toLowerCase() === normName)
+    );
     return found ? found.decision : null;
   }
 
@@ -1393,7 +1538,12 @@ export class RewriteRuleStore {
     groupId?: string
   ): RuleDecision | null {
     const grp = this.resolveTargetGroup(groupId);
-    const idx = grp.refererTags.findIndex((rt) => rt.tagId === tag.id);
+    const normName = (tag.name || '').trim().toLowerCase();
+    const idx = grp.refererTags.findIndex(
+      (rt) =>
+        rt.tagId === tag.id ||
+        (normName.length > 0 && rt.tagName.trim().toLowerCase() === normName)
+    );
     let result: RuleDecision | null = decision;
     if (idx >= 0) {
       if (grp.refererTags[idx].decision === decision) {
@@ -1401,6 +1551,7 @@ export class RewriteRuleStore {
         result = null;
       } else {
         grp.refererTags[idx].decision = decision;
+        grp.refererTags[idx].tagId = tag.id;
         grp.refererTags[idx].tagName = tag.name;
         if (headerMode) grp.refererTags[idx].headerMode = headerMode;
       }
@@ -1431,10 +1582,19 @@ export class RewriteRuleStore {
     }
   }
 
-  public removeRefererTagTarget(tagId: string, groupId?: string): boolean {
+  public removeRefererTagTarget(
+    tagId: string,
+    groupId?: string,
+    tagName?: string
+  ): boolean {
     const grp = this.resolveTargetGroup(groupId);
+    const normName = (tagName || '').trim().toLowerCase();
     const before = grp.refererTags.length;
-    grp.refererTags = grp.refererTags.filter((rt) => rt.tagId !== tagId);
+    grp.refererTags = grp.refererTags.filter(
+      (rt) =>
+        rt.tagId !== tagId &&
+        !(normName.length > 0 && rt.tagName.trim().toLowerCase() === normName)
+    );
     if (grp.refererTags.length !== before) {
       grp.updatedAt = new Date().toISOString();
       this.notifyChange();
@@ -1443,9 +1603,178 @@ export class RewriteRuleStore {
     return false;
   }
 
+  /**
+   * Reconciles stored numeric IDs (`serviceId`, `uriId`, `uaId`, `tagId`) against the
+   * currently loaded dictionary entries and Referer Tags using canonical string keys
+   * (`service.label`, `uri.stem`, `ua.raw` / `ua.display`, `tag.name`).
+   * Ensures rules remain 100% accurate even if dictionaries were rebuilt on another machine
+   * or rules were imported across environments.
+   */
+  public reconcileWithDictionaries(lookup: DictionaryLookupMaps): ReconcileResult {
+    let updatedServices = 0;
+    let updatedUris = 0;
+    let updatedUserAgents = 0;
+    let updatedRefererTags = 0;
+
+    const serviceByLabel = new Map<
+      string,
+      NonNullable<DictionaryLookupMaps['services']>[number]
+    >();
+    const serviceByTuple = new Map<
+      string,
+      NonNullable<DictionaryLookupMaps['services']>[number]
+    >();
+    if (lookup.services) {
+      for (const s of lookup.services) {
+        serviceByLabel.set(s.label.trim().toLowerCase(), s);
+        const tupleKey = `${(s.folder || '').toLowerCase()}|${s.serviceName.toLowerCase()}|${s.serviceType.toLowerCase()}`;
+        serviceByTuple.set(tupleKey, s);
+      }
+    }
+
+    const uriByStem = new Map<string, NonNullable<DictionaryLookupMaps['uris']>[number]>();
+    if (lookup.uris) {
+      for (const u of lookup.uris) {
+        uriByStem.set(u.stem.trim().toLowerCase(), u);
+      }
+    }
+
+    const uaByString = new Map<
+      string,
+      NonNullable<DictionaryLookupMaps['userAgents']>[number]
+    >();
+    if (lookup.userAgents) {
+      for (const ua of lookup.userAgents) {
+        if (ua.raw) {
+          uaByString.set(ua.raw.trim().toLowerCase(), ua);
+        }
+        if (ua.display) {
+          uaByString.set(ua.display.trim().toLowerCase(), ua);
+        }
+      }
+    }
+
+    const tagById = new Map<string, NonNullable<DictionaryLookupMaps['refererTags']>[number]>();
+    const tagByName = new Map<string, NonNullable<DictionaryLookupMaps['refererTags']>[number]>();
+    if (lookup.refererTags) {
+      for (const t of lookup.refererTags) {
+        tagById.set(t.id, t);
+        tagByName.set(t.name.trim().toLowerCase(), t);
+      }
+    }
+
+    for (const grp of this.groups) {
+      // 1. Reconcile Services
+      if (lookup.services && lookup.services.length > 0) {
+        for (const s of grp.services) {
+          const tupleKey = `${(s.folder || '').toLowerCase()}|${(s.serviceName || '').toLowerCase()}|${(s.serviceType || '').toLowerCase()}`;
+          const matched =
+            serviceByLabel.get(s.label.trim().toLowerCase()) ||
+            serviceByTuple.get(tupleKey);
+          if (matched) {
+            if (
+              s.serviceId !== matched.id ||
+              s.label !== matched.label ||
+              s.folder !== matched.folder ||
+              s.serviceName !== matched.serviceName ||
+              s.serviceType !== matched.serviceType
+            ) {
+              s.serviceId = matched.id;
+              s.label = matched.label;
+              s.folder = matched.folder;
+              s.serviceName = matched.serviceName;
+              s.serviceType = matched.serviceType;
+              updatedServices++;
+            }
+          }
+        }
+      }
+
+      // 2. Reconcile URIs
+      if (lookup.uris && lookup.uris.length > 0) {
+        for (const u of grp.uris) {
+          const matched = uriByStem.get(u.stem.trim().toLowerCase());
+          if (matched && (u.uriId !== matched.id || u.stem !== matched.stem)) {
+            u.uriId = matched.id;
+            u.stem = matched.stem;
+            updatedUris++;
+          }
+        }
+      }
+
+      // 3. Reconcile Raw User-Agents
+      if (lookup.userAgents && lookup.userAgents.length > 0) {
+        for (const ua of grp.userAgents) {
+          if (ua.kind !== 'raw') continue;
+          const rawCandidate = (ua.raw || '').trim().toLowerCase();
+          const labelCandidate = (ua.label || '').trim().toLowerCase();
+          const matched =
+            (rawCandidate ? uaByString.get(rawCandidate) : undefined) ||
+            (labelCandidate ? uaByString.get(labelCandidate) : undefined);
+          if (matched) {
+            const expectedKey = `ua:${matched.id}`;
+            if (
+              ua.uaId !== matched.id ||
+              ua.key !== expectedKey ||
+              !ua.raw
+            ) {
+              ua.uaId = matched.id;
+              ua.key = expectedKey;
+              ua.raw = matched.raw;
+              if (!ua.label) {
+                ua.label = matched.display || matched.raw;
+              }
+              if (matched.family && !ua.family) {
+                ua.family = matched.family;
+              }
+              updatedUserAgents++;
+            }
+          }
+        }
+      }
+
+      // 4. Reconcile Referer Tags
+      if (lookup.refererTags && lookup.refererTags.length > 0) {
+        for (const rt of grp.refererTags) {
+          const byId = tagById.get(rt.tagId);
+          if (byId) {
+            if (rt.tagName !== byId.name) {
+              rt.tagName = byId.name;
+              updatedRefererTags++;
+            }
+          } else {
+            const byName = tagByName.get(rt.tagName.trim().toLowerCase());
+            if (byName && (rt.tagId !== byName.id || rt.tagName !== byName.name)) {
+              rt.tagId = byName.id;
+              rt.tagName = byName.name;
+              updatedRefererTags++;
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      updatedServices > 0 ||
+      updatedUris > 0 ||
+      updatedUserAgents > 0 ||
+      updatedRefererTags > 0
+    ) {
+      this.saveToStorage();
+    }
+
+    return {
+      updatedServices,
+      updatedUris,
+      updatedUserAgents,
+      updatedRefererTags,
+    };
+  }
+
   public exportJson(): string {
     return JSON.stringify(
       {
+        version: RULE_STORAGE_SCHEMA_VERSION,
         activeGroupId: this.activeGroupId,
         groups: this.groups,
       },

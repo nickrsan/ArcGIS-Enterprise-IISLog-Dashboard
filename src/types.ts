@@ -60,6 +60,22 @@ export interface DictionariesPayload {
   stats: DatasetStats;
 }
 
+/**
+ * Persistent server/build-side ID registry stored in `data/cache/id-registry.json`.
+ * Never sent to the browser client. Guarantees that once any Service, normalized URI stem,
+ * User-Agent, or Referer string is assigned an integer ID `0..N-1`, that ID remains
+ * permanently locked across all future preprocessing runs (even when older historical
+ * log files are prepended, files are removed, or classifier metadata is refreshed).
+ */
+export interface PersistentIdRegistry {
+  version: number;
+  updatedAt: string;
+  services: string[];   // index === serviceId, value === canonical serviceLabel
+  uris: string[];       // index === uriId, value === canonical normalizedStem
+  userAgents: string[]; // index === uaId, value === raw User-Agent string
+  referers: string[];   // index === refererId, value === raw Referer string
+}
+
 // Binary Cube Header Constants
 export const CUBE_MAGIC = 0x49495343; // "IISC"
 export const CUBE_VERSION = 1;
@@ -112,6 +128,7 @@ export interface RuleTargetUserAgent {
   category?: UACategory;
   uaId?: number;
   label: string;
+  raw?: string;            // Canonical raw User-Agent string for ID-independent reconciliation
   family?: string;
   decision: RuleDecision;
 }

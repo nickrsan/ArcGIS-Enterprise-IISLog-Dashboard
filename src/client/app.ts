@@ -9,6 +9,8 @@ import type {
   ServiceEntry,
   TimezoneMode,
   UACategory,
+  UriEntry,
+  UserAgentEntry,
 } from '../types';
 import { DashboardCharts, formatBytesCompact } from './charts';
 import {
@@ -52,6 +54,9 @@ export class LogViewerApp {
   private hours: string[] = [];
   private servicesById = new Map<number, string>();
   private serviceEntriesById = new Map<number, ServiceEntry>();
+  private uriEntries: UriEntry[] = [];
+  private uaEntries: UserAgentEntry[] = [];
+  private uaRawById = new Map<number, string>();
   private tagStore = new RefererTagStore();
   private ruleStore = new RewriteRuleStore();
   private ruleBuilderMode = false;
@@ -241,12 +246,14 @@ export class LogViewerApp {
           this.refreshRuleBuilderUIAndQuery();
         },
         onRuleToggleUaRaw: (uaId, label, sublabel, decision) => {
+          const rawUa = this.uaRawById.get(uaId) || label;
           this.ruleStore.toggleUserAgentDecision(
             {
               key: `ua:${uaId}`,
               kind: 'raw',
               uaId,
               label,
+              raw: rawUa,
               family: sublabel,
             },
             decision
@@ -337,10 +344,27 @@ export class LogViewerApp {
       if (msg.type === 'INIT_READY') {
         this.hours = msg.hours || [];
         const services: ServiceEntry[] = msg.services || [];
+        this.servicesById.clear();
+        this.serviceEntriesById.clear();
         for (const s of services) {
           this.servicesById.set(s.id, s.label);
           this.serviceEntriesById.set(s.id, s);
         }
+        this.uriEntries = msg.uris || [];
+        this.uaEntries = msg.userAgents || [];
+        this.uaRawById.clear();
+        for (const ua of this.uaEntries) {
+          this.uaRawById.set(ua.id, ua.raw);
+        }
+
+        // Reconcile any stored RewriteRuleStore target IDs against the loaded dictionaries & tags
+        this.ruleStore.reconcileWithDictionaries({
+          services,
+          uris: this.uriEntries,
+          userAgents: this.uaEntries,
+          refererTags: this.tagStore.getTags(),
+        });
+
         const stats: DatasetStats = msg.stats;
         this.filter.startHourIdx = 0;
         this.filter.endHourIdx = Math.max(0, this.hours.length - 1);
@@ -838,6 +862,12 @@ export class LogViewerApp {
       try {
         const text = await file.text();
         this.ruleStore.importJson(text);
+        this.ruleStore.reconcileWithDictionaries({
+          services: Array.from(this.serviceEntriesById.values()),
+          uris: this.uriEntries,
+          userAgents: this.uaEntries,
+          refererTags: this.tagStore.getTags(),
+        });
         importJsonInput.value = '';
         this.refreshRuleBuilderUIAndQuery();
       } catch (err) {
@@ -994,6 +1024,23 @@ export class LogViewerApp {
       parsed.filter.selectedRefererKeys = Array.from(mergedRefs);
     }
 
+    // Bounds-check numeric dictionary IDs in URL hash so out-of-range IDs never break queries
+    if (this.serviceEntriesById.size > 0) {
+      parsed.filter.selectedServiceIds = (parsed.filter.selectedServiceIds || []).filter((id) =>
+        this.serviceEntriesById.has(id)
+      );
+    }
+    if (this.uriEntries.length > 0) {
+      parsed.filter.selectedUriIds = (parsed.filter.selectedUriIds || []).filter(
+        (id) => Number.isInteger(id) && id >= 0 && id < this.uriEntries.length
+      );
+    }
+    if (this.uaEntries.length > 0) {
+      parsed.filter.selectedUaIds = (parsed.filter.selectedUaIds || []).filter(
+        (id) => Number.isInteger(id) && id >= 0 && id < this.uaEntries.length
+      );
+    }
+
     this.filter = {
       ...parsed.filter,
       displayTimeZone: this.getEffectiveTimeZone(),
@@ -1090,6 +1137,9 @@ export class LogViewerApp {
 
   private refreshTagStateAndUI(): void {
     this.syncTagFilterState();
+    this.ruleStore.reconcileWithDictionaries({
+      refererTags: this.tagStore.getTags(),
+    });
     this.renderTagFilterBar();
     this.renderTagsModal();
     this.triggerQuery();

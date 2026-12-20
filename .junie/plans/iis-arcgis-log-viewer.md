@@ -5,262 +5,205 @@ sessionId: session-261215-145124-1814
 # Requirements
 
 ### Overview & Goals
-Extend the **ArcGIS Enterprise IIS Log Traffic Viewer** with an interactive **IIS URL Rewrite Rule Builder Mode** that generates ready-to-use IIS `<rewrite><rules>` XML (`403 Forbidden` or allow policies) directly from the traffic data. Users can toggle **Rule Builder Mode**, mark any **URI / ArcGIS Service**, **User-Agent (category or raw string)**, **Referer**, or **Referer Tag** as **`Allow`** or **`Block`**, organize multiple named Rule Groups, choose whether allowed/blocked referers match `HTTP_REFERER`, `HTTP_ORIGIN`, or both, preview live traffic impact (`Blocked 403` vs `Allowed` requests and bandwidth) against the in-memory data cube, and export IIS `web.config` XML, human-readable policy summaries, or JSON backups.
+Ensure that all data stored in the browser (`localStorage` for **Referer Tags** and **IIS URL Rewrite Rule Groups**, as well as shareable **URL Hash `#...` links**) remains 100% stable, accurate, and never lost across any form of application update or dataset change — including **adding older historical log files** (e.g., `u_ex260801.log` prior to `u_ex260901.log`), adding newer log files, removing log files, or updating classifier logic.
+
+This will be achieved through a two-layer defense-in-depth architecture:
+1. **Build-Cache Persistent ID Registry (`data/cache/id-registry.json`)**: A server/build-side lookup file stored in `data/cache/` (never sent to the client) that permanently binds every discovered Service, normalized URI stem, User-Agent, and Referer string to a stable integer ID across all future preprocessing runs.
+2. **Client-Side Canonical Key Reconciliation & Non-Destructive `localStorage` Migration**: Self-healing logic in `RewriteRuleStore`, `RefererTagStore`, `FacetTablesRenderer`, `CubeQueryEngine`, and `LogViewerApp` that matches and reconciles stored browser items by their canonical string keys (`service.label`, `uri.stem`, `ua.raw` / `ua.label`, `referer.key`, `tag.id` / `tag.name`) even if the browser connects to a different server build, alongside versioned, backup-safe `localStorage` persistence.
 
 ### Scope
 #### In Scope
-- **Rule Builder Mode Toggle & Clean UI Decluttering**:
-  - Add a **🛡️ Rule Builder Mode** toggle button in the top header/toolbar.
-  - When Rule Builder Mode is active:
-    - Render one-click **`[✓ Allow]`** and **`[✕ Block]`** action pills on rows in the **URIs & ArcGIS Services**, **User-Agents** (both category rows and raw UA rows), and **Referers** facet tables, as well as a quick selector to add saved **Referer Tags** as `Allow` or `Block` targets.
-    - **Declutter Referer Tagging Controls**: Hide the inline quick-tagging row (`🏷 Apply Tag` / `+ New Tag`) beneath selected Referer rows and the `🏷 Tags & Export` creation button while in Rule Builder Mode so row interactions stay focused on rule building, while **keeping the Referer Tag Filter strip (`Filter by Tag: ...`) and row tag badges visible** so users can still filter by tag.
-  - Display a docked **Rule Builder Tray** at the bottom of the screen summarizing the active Rule Group's `Allow` and `Block` items, live simulated traffic impact (`Would Block: X reqs / Y MB`), quick `Referer / Origin` match mode selector, and a **`Generate Rules / Manage Groups`** button that opens the full Rule Builder Modal.
-- **Multi-Rule List (Named Rule Groups) & Intuitive "Allow X if Y unless Z" Synthesis**:
-  - Support creating, editing, reordering, enabling/disabling, and deleting multiple named **Rule Groups** (persisted in `localStorage` under `iis_log_viewer_rewrite_rules_v1`).
-  - Within each Rule Group, users categorize items into simple **`Allow`** or **`Block`** buckets across three dimensions:
-    1. **URIs / ArcGIS Services** (`Target Scope` / `Allow` vs `Explicit Block`).
-    2. **Referers & Referer Tags** (`Allow` vs `Block`), with per-group or per-item header matching mode: **`Referer Only` (`{HTTP_REFERER}`)**, **`Origin Only` (`{HTTP_ORIGIN}`)**, or **`Referer or Origin` (both `{HTTP_REFERER}` and `{HTTP_ORIGIN}`)**.
-    3. **User-Agents** (`Allow` vs `Block` for categories or specific raw User-Agent strings).
-  - Automatically synthesize clean, deterministic IIS URL Rewrite `<rule>` blocks (returning `403 Forbidden` via `<action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden: Blocked by traffic policy" ... />` or `<action type="None" stopProcessing="true" />` for explicit allow rules) that handle combinations like *"Allow traffic to Service X if Referer/Origin is Y, unless User-Agent is Z"* without requiring manual boolean tree construction.
-- **Referer Tag Base-URL Expansion**:
-  - When a **Referer Tag** (e.g., `Internal Agency` containing `conservation.ca.gov` and `caloes.ca.gov`) is added to a Rule Group's `Allow` or `Block` list, expand the tag into its constituent base domain/URL patterns in the generated IIS XML policy (matching `https?://([a-z0-9-]+\.)*conservation\.ca\.gov(/.*|$)` for `HTTP_REFERER` and `https?://([a-z0-9-]+\.)*conservation\.ca\.gov(:[0-9]+)?$` for `HTTP_ORIGIN`).
-- **Safety Toggles & Live Traffic Impact Simulation**:
-  - Provide per-rule-group or global safety toggles:
-    - **Exempt CORS `OPTIONS` Preflight Requests** (`{REQUEST_METHOD} != OPTIONS`).
-    - **Exempt Health-Check Probes** (`ELB-HealthChecker`, `UptimeRobot`, `/arcgis/rest/info/healthCheck`).
-    - **Allow Empty / Direct Referer (`-`)** toggle when enforcing a Referer allowlist.
-  - Evaluate the active Rule Group (or all enabled Rule Groups) against the active filter window in the Web Worker / client cube engine to show exact simulated counts and bandwidth (`Blocked 403 Requests`, `Blocked %`, `Blocked Bytes`, `Allowed Requests`).
-- **IIS `web.config` XML, Policy Summary & JSON Export Modal**:
-  - Generate formatted, copy-ready IIS `<system.webServer><rewrite><rules>...</rules></rewrite></system.webServer>` XML with comments explaining each generated rule.
-  - Provide one-click **Copy XML**, **Download `web.config` / `.xml`**, **Download Markdown Policy Summary**, and **Export / Import Rule Groups JSON**.
+- **Persistent Build-Cache Dictionary ID Registry (`data/cache/id-registry.json`)**:
+  - Persist a canonical string-to-integer-ID lookup registry in `data/cache/id-registry.json` during `npm run preprocess` (kept on the backend build cache only, not transmitted to the browser).
+  - Automatically bootstrap/seed `data/cache/id-registry.json` from the existing `data/dictionaries.json` if `id-registry.json` does not exist yet, ensuring every ID currently used by the browser today (`0..N-1`) is permanently locked in.
+  - Guarantee that adding older log files (e.g., `u_ex260801.log`), adding newer log files, removing log files, or re-running preprocessing after code updates preserves all previously assigned `serviceId`, `uriId`, `uaId`, and `refererId` values, assigning new sequential IDs (`N, N+1, ...`) only to newly discovered items.
+  - Maintain dense `0..N-1` arrays in `data/dictionaries.json` so `O(1)` typed-array indexing in `CubeQueryEngine` remains unchanged while refreshing classifier metadata (e.g. updated `operation`, `family`, or `category`) in place at each item's permanent ID.
+- **Client-Side Canonical Key Self-Healing (`RewriteRuleStore`, `FacetTablesRenderer`, `CubeQueryEngine`)**:
+  - Persist canonical string identifiers on all rule target entries (`service.label`, `uri.stem`, `ua.raw` and `ua.label`, `referer.key`, `tag.id` and `tag.name`).
+  - Add `reconcileWithDictionaries(dicts)` in `RewriteRuleStore` (and invoke it upon receiving dictionary metadata from the Web Worker) so that if any stored `serviceId`, `uriId`, or `uaId` (`key: "ua:<id>"`) ever differs from the loaded `dictionaries.json` (for example, when importing a rule JSON backup from another machine), its numeric ID is automatically updated in place using its canonical string key.
+  - Update `FacetTablesRenderer` (`src/client/tables.ts`) and `CubeQueryEngine.compileRuleGroups` (`src/client/worker.ts`) to resolve rule decisions and impact bitmasks by **both** numeric ID and canonical string key (`service.label`, `uri.stem`, `ua.raw` / `ua.display`).
+  - Reconcile `RuleTargetRefererTag` references in `RewriteRuleStore` by `tagId` with case-insensitive fallback to `tagName` so recreated tags re-link seamlessly.
+- **Non-Destructive `localStorage` Versioning & Backup Protection (`RefererTagStore` & `RewriteRuleStore`)**:
+  - Add explicit schema versioning (`version: 2`, backward-compatible with `v1` and unversioned arrays) to `iis_log_viewer_referer_tags_v1` and `iis_log_viewer_rewrite_rules_v1`.
+  - Ensure that if `localStorage` contains corrupted JSON or an unexpected schema during an app update, the raw payload is preserved in a backup key (`<storageKey>_backup`) before initializing defaults so user data is never silently destroyed.
+  - Preserve unknown/extra properties during sanitization for forward compatibility, and ensure `RefererTagStore` also supports JSON export/import alongside `RewriteRuleStore`.
+- **Shareable URL Hash (`#...`) Stability & Bounds Safety**:
+  - Because `data/cache/id-registry.json` keeps `serviceId`, `uriId`, and `uaId` invariant when adding older or newer log files, existing `#services=...&uris=...&uas=...` links remain valid.
+  - Add bounds-checking and canonical key fallback when applying URL hash state so out-of-range IDs or shifted timelines never break query execution.
 
 #### Out of Scope
-- Directly modifying a live IIS server's `C:\inetpub\wwwroot\web.config` over the network (output is generated in the browser for review, copy, or file download).
+- External database dependencies (all build-cache persistence remains self-contained in `data/cache/`).
+- Sending `data/cache/id-registry.json` over the network to the browser client.
 
 ### User Stories
-- **As a GIS Administrator**, I want to toggle on Rule Builder Mode, click `Allow` on an ArcGIS Service (e.g., `Environment/Fire_Severity_Zones (MapServer)`), click `Allow` on a partner Referer or Referer Tag (`conservation.ca.gov`), and click `Block` on abusive scraper User-Agents (`Trove/1.0`, `python-requests`) so the tool automatically writes the IIS URL Rewrite rules that allow traffic to that service from that referer/origin unless the user agent is blocked.
-- **As a Security / Platform Engineer**, I want to specify whether an allowed referer domain should be checked against `HTTP_REFERER`, `HTTP_ORIGIN`, or **both** (`Referer or Origin`), so modern CORS `fetch`/XHR requests from web mapping apps that send `Origin` (or `Referer`) are properly allowed.
-- **As a Traffic Analyst**, I want Referer inline tagging buttons hidden while I am in Rule Builder Mode so the Referers table isn't cluttered, while still keeping the Referer Tag filter bar available to slice traffic.
-- **As an Operations Engineer**, I want to see a live simulation of how many requests and gigabytes in the current time window would have returned `403 Forbidden` under my rules before deploying them to IIS.
+- **As a GIS Administrator**, I want to drop older historical IIS log files (e.g., August logs `u_ex2608*.log`) or newer daily logs into `logs/` and run `npm run preprocess` without any of my saved IIS URL Rewrite Rule Groups, Referer Tags, or bookmarked `#...` share links breaking or pointing to the wrong services/URIs.
+- **As a Platform Engineer**, I want the application to self-heal stored rule targets using their canonical URI stems, Service labels, User-Agent strings, and Referer Tag names even if `data/cache/` is rebuilt on a different server or if I import rules across environments.
+- **As a Traffic Analyst**, I want confidence that browser `localStorage` updates are non-destructive and backward-compatible across code updates so my curated Referer Tags and Traffic Policies are never lost.
 
 ### Functional Requirements
-1. **Rule Builder Mode & Clutter-Free Table Actions**:
-   - Clicking **🛡️ Rule Builder** in the header toggles `ruleBuilderMode: boolean`.
-   - When `ruleBuilderMode === true`:
-     - Every row in **URIs & ArcGIS Services**, **User-Agents**, and **Referers** displays compact `[Allow]` and `[Block]` toggle buttons. Clicking `[Allow]` or `[Block]` adds/removes that item in the currently active Rule Group without triggering row cross-filter selection (`ev.stopPropagation()`).
-     - In the **Referers** table, the inline quick-tagging sub-row (`<tr class="referer-quick-tag-row">`) and the `🏷 Tags & Export` creation button are hidden to prevent UI clutter, while the `#referer-tag-filter-bar` (tag filter pills) and row tag badges remain visible.
-     - A Referer Tag selector in the Rule Builder Tray/Modal (and optional `[Allow]`/`[Block]` actions on tag pills in Rule Builder Mode) lets users add an entire Referer Tag to the active Rule Group.
-2. **Multi-Rule Groups & Rule Synthesis Semantics**:
-   - Users can maintain multiple named `RewriteRuleGroup` entries (e.g., *"Rule 1: Protect Fire Severity Service"*, *"Rule 2: Block Scraper Bots Globally"*).
-   - Each `RewriteRuleGroup` supports two clear policy templates or auto-synthesized behaviors based on the items placed in `Allow` and `Block`:
-     - **Explicit Block Rule (`Unless / Deny`)**: If a group has **Blocked URIs/Services**, **Blocked Referers/Tags**, or **Blocked User-Agents**, generate a `<rule>` that returns `403 Forbidden` when the request targets the group's scoped URIs (or `.*` if no URI scope is restricted) AND matches any Blocked UA or Blocked Referer/Origin (unless it matches an explicit Allowed exemption).
-     - **Allowlist Enforcement Rule (`Allow X only if Y`)**: If a group has **Allowed Referers/Tags** and/or **Allowed User-Agents** (scoped to the group's **Allowed/Scoped URIs/Services**, or `.*` if global), generate a `<rule>` that returns `403 Forbidden` when a request hits those URIs and does **NOT** match the Allowed Referers/Origins (`negate="true"`) or does **NOT** match the Allowed User-Agents (`negate="true"`).
-     - When both are present (e.g., *Allow Service X if Referer is Y, unless User-Agent is Z*), the generator emits the **Unless/Block Rule first** (`stopProcessing="true"`) followed immediately by the **Allowlist Enforcement Rule** (`stopProcessing="true"`), or combines them using `logicalGrouping="MatchAll"` conditions (`{HTTP_USER_AGENT}` matches Z OR `{HTTP_REFERER}` does not match Y -> `403`).
-3. **Referer vs. Origin Header Matching (`referer` | `origin` | `both`)**:
-   - For Referer/Tag rules, users can choose:
-     - **`Referer Only`**: checks `{HTTP_REFERER}`.
-     - **`Origin Only`**: checks `{HTTP_ORIGIN}`.
-     - **`Both Referer & Origin` (Default Recommended)**:
-       - When **Blocking** a domain `D`: block if `{HTTP_REFERER}` matches `D` **OR** `{HTTP_ORIGIN}` matches `D`.
-       - When **Allowing** a domain `D` (Allowlist Enforcement): allow if `{HTTP_REFERER}` matches `D` **OR** `{HTTP_ORIGIN}` matches `D` (i.e. in a negated `403` block rule with `logicalGrouping="MatchAll"`, block only when **neither** `{HTTP_REFERER}` nor `{HTTP_ORIGIN}` matches `D`!).
-4. **Referer Tag Base-URL Policy Expansion**:
-   - When a `RefererTag` is referenced in a rule group, resolve all `tag.items` (e.g. `conservation.ca.gov`, `https://maps.dfg.ca.gov/viewer`) into canonical base domain/URL regex patterns in the generated IIS XML conditions, and annotate the XML comment with the source Tag name and its expanded base URLs.
-5. **ArcGIS Service URI Pattern Expansion**:
-   - When an ArcGIS Service entry `<Folder>/<Service> (<ServiceType>)` is added in combined service mode, generate a regex matching both the REST endpoint `/arcgis/rest/services/<Folder>/<Service>/<ServiceType>(/.*|$)` and the dynamic output directory `/arcgis/rest/directories/arcgisoutput/<Folder>/<Service>_<ServiceType>(/.*|$)`.
-   - When a normalized raw URI stem containing `*` (e.g. `.../_ags_map*.png`) is added, convert `*` to `[^/]*` in the IIS URL regex.
+1. **Persistent Build-Cache ID Assignment (`src/preprocess.ts`)**:
+   - Before merging daily caches in `mergeDailyCaches()`, load `data/cache/id-registry.json`.
+   - If `data/cache/id-registry.json` does not exist, check if `data/dictionaries.json` already exists; if so, seed the initial ID mappings (`services`, `uris`, `userAgents`, `referers`) from `data/dictionaries.json` so existing IDs `0..N-1` are preserved identically.
+   - When iterating through `dailySummaries` (regardless of chronological filename order):
+     - Look up each `serviceLabel`, `normalizedStem`, `rawUa`, and `rawReferer` in the registry first.
+     - Only assign a new ID (`nextId++`) when a key has never been seen before in the registry.
+     - Emit `globalServices`, `globalUris`, `globalUserAgents`, and `globalReferers` ordered by their permanent `0..N-1` IDs, and save the updated `data/cache/id-registry.json`.
+2. **Client-Side Canonical Key Reconciliation (`src/client/ruleBuilder.ts`, `src/client/tables.ts`, `src/client/worker.ts`, `src/client/app.ts`)**:
+   - Extend `RuleTargetUserAgent` with optional `raw?: string` so raw User-Agent targets record both display and raw strings.
+   - Implement `RewriteRuleStore.reconcileWithDictionaries(dicts, tags?)` to remap any stale `serviceId` (via `label` or `folder/serviceName/serviceType`), `uriId` (via `stem`), `uaId` / `key: "ua:<id>"` (via `raw` or `label`), and `tagId` (via `tagName`) to the current dictionary/tag IDs and persist the healed state.
+   - Update `FacetTablesRenderer` (`renderUriTable`, `renderUaTable`) so `[✓ Allow]` / `[✕ Block]` active states match rows by ID **or** canonical string (`label` / `stem`).
+   - Update `CubeQueryEngine.compileRuleGroups` (`buildUriMask`, `buildUaMask`) to match Services and URIs by `serviceId` / `uriId` **and** by canonical `label` / `stem` fallback.
+3. **Backup-Safe `localStorage` Persistence (`src/client/tags.ts`, `src/client/ruleBuilder.ts`)**:
+   - Before resetting on parse error in `loadFromStorage()`, copy the raw unparseable string to `${STORAGE_KEY}_backup` so user data can always be recovered.
+   - Normalize and deduplicate items non-destructively while preserving all existing fields (`id`, `name`, `color`, `items`, `createdAt`, `updatedAt`, decisions, and header modes).
 
 # Technical Design
 
 ### Current Implementation
-- `src/client/tables.ts` (`FacetTablesRenderer`) renders `renderUriTable`, `renderUaTable`, and `renderRefererTable`. Currently, `renderRefererTable` renders `<tr class="referer-quick-tag-row">` whenever `row.isSelected === true`.
-- `src/client/tags.ts` (`RefererTagStore`) stores user-defined Referer Tags in `localStorage` and provides `doesRefererMatchTarget` for exact + subdomain hierarchy matching.
-- `src/client/worker.ts` (`CubeQueryEngine`) holds all dictionaries (`services`, `uris`, `userAgents`, `referers`) and typed-array cube columns in memory.
-- `src/client/app.ts` (`LogViewerApp`) coordinates UI state, modals, and static bundle modules, which `src/server.ts` (`buildClientBundle`) bundles into `public/js/bundle.js`.
+- `src/preprocess.ts` (`mergeDailyCaches`, lines 255–344) currently initializes empty maps (`serviceLabelToId`, `uriStemToId`, `uaRawToId`, `refererRawToId`) on every run and assigns IDs `0, 1, 2, ...` as it iterates over `logFiles` in sorted filename order. Adding an older file (e.g. `u_ex260801.log`) causes its URIs, Services, UAs, and Referers to be assigned IDs `0..K`, shifting all previously assigned IDs from `u_ex260901.log` onward.
+- `src/client/tables.ts` (`renderUriTable`, lines 99–108; `renderUaTable`, lines 209–214) and `src/client/worker.ts` (`compileRuleGroups`, lines 1103–1116) currently look up Service and URI rule decisions strictly by numeric `serviceId` and `uriId`, and raw User-Agent decisions in `tables.ts` by `ua:${child.key}`.
+- `src/client/app.ts` (`setupWorkerListeners`, lines 337–355) currently receives `hours`, `services`, and `stats` in the `INIT_READY` message from the Web Worker, without reconciling stored `RewriteRuleStore` IDs against the loaded dictionaries.
 
 ### Key Decisions
-1. **Dedicated IIS Rule Builder & Simulator Module (`src/client/ruleBuilder.ts`)**:
-   - *Decision*: Create `src/client/ruleBuilder.ts` containing `RewriteRuleStore` (`localStorage` persistence for multi-rule groups), regex pattern compilers for ArcGIS Services, URI stems, User-Agents, Referer/Origin base URLs, and Referer Tags, XML generator (`generateIisRewriteXml`), human-readable policy summary generator (`generatePolicySummaryMarkdown`), and in-memory traffic impact evaluator (`evaluateRuleGroupsImpact`).
-   - *Rationale*: Keeps all IIS XML generation, regex escaping, Referer/Origin boolean condition synthesis, and tag base-URL expansion pure, deterministic, and directly unit-testable in `src/tests/runTests.ts`.
-2. **Translating "Allow URI X if Referer/Origin Y, unless UA Z" into Clean IIS `<rule>` Elements**:
-   - *Decision*: For each enabled `RewriteRuleGroup`, synthesize up to two crisp IIS `<rule>` blocks (or a single rule when only one condition type exists):
-     - **Step A — Explicit Deny / "Unless" Rule (`<Group Name> - Block Deny List`)**:
-       - `<match url="<Scoped URI Regex or .*>" ignoreCase="true" />`
-       - Safeguard conditions (`{REQUEST_METHOD}` != `OPTIONS`, health-check exclusions, and any explicit `Allow` overrides).
-       - `<conditions logicalGrouping="MatchAny">`: matches Blocked User-Agents (`{HTTP_USER_AGENT}`) or Blocked Referers/Origins (`{HTTP_REFERER}` / `{HTTP_ORIGIN}`).
-       - `<action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden" statusDescription="Blocked by IIS traffic policy" />`
-     - **Step B — Allowlist Enforcement Rule (`<Group Name> - Enforce Allowlist`)** (emitted when `allowedReferers`/`allowedTags` or `allowedUas` are non-empty):
-       - `<match url="<Scoped URI Regex or .*>" ignoreCase="true" />`
-       - For Referer/Origin Allowlist:
-         - If `headerMode === 'referer'`: `<add input="{HTTP_REFERER}" pattern="^https?://([a-z0-9-]+\.)*(domain1\.gov|domain2\.gov)(/.*|$)" negate="true" />`
-         - If `headerMode === 'origin'`: `<add input="{HTTP_ORIGIN}" pattern="^https?://([a-z0-9-]+\.)*(domain1\.gov|domain2\.gov)(:[0-9]+)?$" negate="true" />`
-         - If `headerMode === 'both'`: With `logicalGrouping="MatchAll"`, add **both** negated conditions (`{HTTP_REFERER}` does NOT match allowed pattern **AND** `{HTTP_ORIGIN}` does NOT match allowed pattern). Because of De Morgan's law (`!(RefMatches || OriginMatches) === (!RefMatches && !OriginMatches)`), IIS blocks with `403` **only when neither `Referer` nor `Origin` matches the allowed domain list** — meaning a valid match in **either** `Referer` or `Origin` is allowed through!
-       - `<action type="CustomResponse" statusCode="403" subStatusCode="0" statusReason="Forbidden" statusDescription="Origin or Referer not in allowlist" />`
-   - *Rationale*: IIS URL Rewrite 2.0 does not support nested AND/OR sub-groups inside a single `<conditions>` block. Using De Morgan's law for `both` (`!Referer && !Origin`) inside `logicalGrouping="MatchAll"` and emitting ordered rules (`Explicit Block` followed by `Enforce Allowlist`) achieves 100% exact boolean semantics in standard IIS URL Rewrite 2.0 without custom modules!
-3. **Expanding Referer Tags into Canonical Base URLs**:
-   - *Decision*: Provide `expandRefererKeyToBasePattern(key: string)` in `src/client/ruleBuilder.ts` that normalizes any tagged referer entry (whether tagged at Depth 2 `ca.gov`, Depth 3 `conservation.ca.gov`, Full Host `maps.conservation.ca.gov`, or Full URL `https://maps.conservation.ca.gov/app/index.html?id=1`) into its clean base hostname or base URL prefix (`https?://([a-z0-9-]+\.)*conservation\.ca\.gov`), deduplicating overlapping subdomain patterns when a parent domain is already present in the same tag.
-   - *Rationale*: Directly satisfies the requirement that Referer Tags used in a policy are written cleanly as base URLs in the generated IIS XML.
+1. **Server-Only Build-Cache Registry (`data/cache/id-registry.json`) Seeded from Existing `data/dictionaries.json`**:
+   - *Decision*: Store a persistent ID registry at `data/cache/id-registry.json` containing ordered arrays of canonical keys (`services: string[]`, `uris: string[]`, `userAgents: string[]`, `referers: string[]`) where each element's array index is its permanent integer ID. If `data/cache/id-registry.json` does not exist yet when `preprocess` runs, initialize it from the existing `data/dictionaries.json` before scanning `dailySummaries`.
+   - *Rationale*: Storing an ordered `string[]` per dimension in `data/cache/id-registry.json` is compact, fast to load/save in Node, never needs to be sent to the browser, and guarantees that every ID `0..N-1` already in the user's browser today remains identical forever — even when older log files are added to `logs/`.
+2. **Dual-Layer Stability (Persistent Build IDs + Client String-Key Self-Healing)**:
+   - *Decision*: Combine build-time ID stability (`data/cache/id-registry.json`) with runtime string-key reconciliation (`RewriteRuleStore.reconcileWithDictionaries` + string fallback matching in `CubeQueryEngine` and `FacetTablesRenderer`).
+   - *Rationale*: Build-cache persistence ensures zero ID drift during normal log additions and rebuilds; client-side string reconciliation ensures that even if `data/` is regenerated from scratch without a cache or rules are imported across machines, zero browser data is ever lost or mis-targeted.
+3. **Non-Destructive Versioned `localStorage` with Automatic Backup Slot**:
+   - *Decision*: Wrap `RefererTagStore` and `RewriteRuleStore` storage reads/writes with versioned envelopes (`version: 2`, backward-compatible with `v1`) and write any unparseable payload to `iis_log_viewer_referer_tags_v1_backup` / `iis_log_viewer_rewrite_rules_v1_backup` rather than overwriting without backup.
+   - *Rationale*: Protects against data loss from manual `localStorage` edits, partial writes, or schema upgrades across application versions.
 
 ### Architecture Diagram
 ```mermaid
 graph LR
-  subgraph Facet Tables UI
-    T[Toggle Rule Builder Mode]
-    R[Row Allow and Block Buttons]
-    TF[Tag Filter Bar Kept Visible]
+  subgraph Build Preprocessor
+    OLD[Existing dictionaries.json] -. Seed once .-> REG[data/cache/id-registry.json]
+    LOGS[logs/u_ex*.log Old and New] --> CACHE[data/cache/u_ex*.json]
+    CACHE --> MERGE[mergeDailyCaches]
+    REG <--> MERGE
+    MERGE --> DICT[data/dictionaries.json]
+    MERGE --> CUBE[data/cube.bin]
   end
 
-  subgraph Rule Builder Engine
-    RS[src/client/ruleBuilder.ts RewriteRuleStore]
-    SIM[Traffic Impact Simulator]
-    XML[IIS web.config XML Synthesizer]
+  subgraph Browser Client Storage and Engine
+    LS_TAGS[localStorage RefererTagStore]
+    LS_RULES[localStorage RewriteRuleStore]
+    HASH[URL Hash State]
+    W[Web Worker CubeQueryEngine]
+    RECON[Self-Healing Key Reconciler]
   end
 
-  subgraph Output and Inspection
-    TRAY[Docked Rule Tray and Live Impact]
-    MOD[Multi-Rule Manager and XML Modal]
-  end
-
-  T --> R
-  R --> RS
-  RS --> SIM
-  SIM --> TRAY
-  RS --> XML
-  XML --> MOD
+  DICT --> W
+  CUBE --> W
+  W --> RECON
+  LS_RULES <--> RECON
+  LS_TAGS <--> RECON
+  HASH --> RECON
 ```
 
 ### Data Models / Contracts
 ```typescript
-// Added to src/types.ts
-export type RuleDecision = 'allow' | 'block';
-export type RefererHeaderMode = 'both' | 'referer' | 'origin';
-
-export interface RuleTargetService {
-  serviceId: number;
-  label: string;
-  folder: string | null;
-  serviceName: string;
-  serviceType: string;
-  decision: RuleDecision;
+// Build-cache persistent ID registry stored in data/cache/id-registry.json (not sent to client)
+export interface PersistentIdRegistry {
+  version: number;
+  updatedAt: string;
+  services: string[];   // index === serviceId, value === canonical serviceLabel
+  uris: string[];       // index === uriId, value === canonical normalizedStem
+  userAgents: string[]; // index === uaId, value === raw User-Agent string
+  referers: string[];   // index === refererId, value === raw Referer string
 }
 
-export interface RuleTargetUri {
-  uriId: number;
-  stem: string;
-  decision: RuleDecision;
-}
-
+// Updated in src/types.ts
 export interface RuleTargetUserAgent {
   key: string;             // "cat:bot_script" or "ua:123"
   kind: 'category' | 'raw';
   category?: UACategory;
   uaId?: number;
   label: string;
+  raw?: string;            // Canonical raw User-Agent string for ID-independent reconciliation
   family?: string;
   decision: RuleDecision;
 }
 
-export interface RuleTargetReferer {
-  key: string;             // e.g. "conservation.ca.gov" or "(Direct / None)"
-  decision: RuleDecision;
-  headerMode?: RefererHeaderMode; // Optional override; defaults to group.refererHeaderMode
-}
-
-export interface RuleTargetRefererTag {
-  tagId: string;
-  tagName: string;
-  decision: RuleDecision;
-  headerMode?: RefererHeaderMode;
-}
-
-export interface RewriteRuleGroup {
-  id: string;
-  name: string;
-  enabled: boolean;
-  description?: string;
-  refererHeaderMode: RefererHeaderMode; // 'both' | 'referer' | 'origin'
-  allowEmptyReferer: boolean;           // If true, empty "-" referer is exempted from allowlist blocks
-  exemptOptionsRequests: boolean;       // If true, HTTP OPTIONS preflights are not blocked
-  exemptHealthChecks: boolean;          // If true, ELB/UptimeRobot health probes are not blocked
-  services: RuleTargetService[];
-  uris: RuleTargetUri[];
-  userAgents: RuleTargetUserAgent[];
-  referers: RuleTargetReferer[];
-  refererTags: RuleTargetRefererTag[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface RuleImpactSummary {
-  totalEvaluatedRequests: number;
-  blockedRequests: number;
-  blockedBytes: number;
-  blockedPercent: number;
-  allowedRequests: number;
-  allowedBytes: number;
-  byGroupId: Record<string, {
-    blockedRequests: number;
-    blockedBytes: number;
-    matchedScopeRequests: number;
+// Added to src/client/ruleBuilder.ts
+export interface DictionaryLookupMaps {
+  services?: ReadonlyArray<{
+    id: number;
+    label: string;
+    folder: string | null;
+    serviceName: string;
+    serviceType: string;
   }>;
+  uris?: ReadonlyArray<{ id: number; stem: string }>;
+  userAgents?: ReadonlyArray<{ id: number; raw: string; display: string; family?: string }>;
+  refererTags?: ReadonlyArray<{ id: string; name: string }>;
+}
+
+export interface ReconcileResult {
+  updatedServices: number;
+  updatedUris: number;
+  updatedUserAgents: number;
+  updatedRefererTags: number;
 }
 ```
 
 ### File Structure
-- `src/types.ts` — Add `RuleDecision`, `RefererHeaderMode`, `RewriteRuleGroup`, `RuleTarget*` interfaces, and `RuleImpactSummary`.
-- `src/client/ruleBuilder.ts` *(new)* — Implement `RewriteRuleStore` (`localStorage` persistence for multi-rule groups), base-URL/regex builders for ArcGIS Services (`rest/services` + `arcgisoutput`), normalized URIs, User-Agent categories/strings, Referers (`HTTP_REFERER`, `HTTP_ORIGIN`, or `both`), and Referer Tags, plus `generateIisRewriteXml`, `generatePolicySummaryMarkdown`, and impact simulation helpers.
-- `src/client/worker.ts` — Add rule impact simulation support (`simulateRules` / `ruleGroups` evaluation in `CubeQueryEngine`) so the dashboard can compute exact `Blocked (403)` vs `Allowed` request and byte counts across the active filter window in milliseconds.
-- `src/client/tables.ts` — Update `FacetTablesRenderer` (`renderUriTable`, `renderUaTable`, `renderRefererTable`) to accept `ruleBuilderMode: boolean` and current rule group state:
-  - When `ruleBuilderMode === true`: render `[✓ Allow]` and `[✕ Block]` buttons on URI/Service rows, UA category & raw rows, and Referer rows; hide the `<tr class="referer-quick-tag-row">` inline tagging bar to prevent UI clutter.
-- `src/client/app.ts` — Wire the **🛡️ Rule Builder Mode** toggle, hide `#btn-open-tags-modal` when in Rule Builder Mode (while keeping `#referer-tag-filter-bar` visible), render the docked **Rule Builder Tray** with live impact counts, and manage the **IIS URL Rewrite Rule Generator Modal** (multi-rule group tabs, item chips, Referer/Origin header mode selector, XML preview, Copy/Download actions).
-- `src/server.ts` — Add `'ruleBuilder'` to `buildClientBundle` and regenerate `public/js/bundle.js`.
-- `public/index.html` & `public/styles.css` — Add the **🛡️ Rule Builder** toggle button in the header, the docked Rule Builder Tray, the IIS Rule Builder Modal markup, and styles for `[Allow]` / `[Block]` pills, rule group tabs, and XML code preview.
-- `src/tests/runTests.ts`, `FEATURES.md`, `README.md`, `documentation/USER_GUIDE.md`, `documentation/DEVELOPER_GUIDE.md` — Add unit and integration tests for IIS XML generation, De Morgan `Referer + Origin` condition generation, Referer Tag base-URL expansion, ArcGIS Service + `arcgisoutput` pattern generation, and cube traffic impact simulation; update documentation.
+- `src/types.ts` — Add `PersistentIdRegistry` interface and optional `raw?: string` on `RuleTargetUserAgent`.
+- `src/preprocess.ts` — Implement `loadOrSeedIdRegistry(cacheDir, dataDir)` and `saveIdRegistry(cacheDir, registry)`, and update `mergeDailyCaches()` so all `services`, `uris`, `userAgents`, and `referers` retain their permanent IDs from `data/cache/id-registry.json` regardless of whether older or newer log files are added.
+- `src/client/ruleBuilder.ts` — Add `reconcileWithDictionaries(lookup: DictionaryLookupMaps): ReconcileResult` to `RewriteRuleStore`, update `toggleServiceDecision`, `toggleUriDecision`, `toggleUserAgentDecision`, and `toggleRefererTagDecision` to match by both ID and canonical string (`label`, `stem`, `raw`/`label`, `tagName`), and add non-destructive backup preservation (`RULE_STORAGE_BACKUP_KEY`) on storage load.
+- `src/client/tags.ts` — Add non-destructive backup preservation (`TAG_STORAGE_BACKUP_KEY`), schema version envelope (`version: 2`, fully backward-compatible with `v1`), and `exportJson()` / `importJson()` helper methods on `RefererTagStore`.
+- `src/client/tables.ts` — Update `renderUriTable` and `renderUaTable` so row `[✓ Allow]` / `[✕ Block]` highlights check both numeric ID (`serviceId`, `uriId`, `uaId`) and canonical string (`row.label`), passing `raw` / `label` cleanly to callbacks.
+- `src/client/worker.ts` — Update `CubeQueryEngine.compileRuleGroups` (`buildUriMask`, `buildUaMask`) to resolve rule targets by both numeric ID and canonical `service.label` / `uri.stem` / `ua.raw` / `ua.display`, and add a worker message (`RECONCILE_RULES` or include dictionary lookup resolution in `INIT_READY` / worker query) so `RewriteRuleStore` heals any stale IDs on load.
+- `src/client/urlState.ts` & `src/client/app.ts` — Add bounds validation for `selectedServiceIds`, `selectedUriIds`, and `selectedUaIds` when restoring URL hashes, and trigger rule reconciliation when the worker initializes.
+- `src/tests/runTests.ts`, `FEATURES.md`, `README.md`, `documentation/USER_GUIDE.md`, `documentation/DEVELOPER_GUIDE.md` — Add unit and integration tests for `id-registry.json` stability when prepending older log files, client-side ID reconciliation, and non-destructive `localStorage` upgrades; update documentation.
 
 ### Risks & Mitigations
-- **IIS URL Rewrite Condition Grouping Limitations (No Nested AND/OR)**:
-  - *Mitigation*: When allowing a Referer domain across **both** `HTTP_REFERER` and `HTTP_ORIGIN`, a `403` block rule with `logicalGrouping="MatchAll"` uses two negated conditions (`negate="true"` on `{HTTP_REFERER}` AND `negate="true"` on `{HTTP_ORIGIN}`). This guarantees a request is blocked only if *neither* header matches the allowed base URLs. When blocking a Referer across both headers, `logicalGrouping="MatchAny"` blocks if *either* header matches.
-- **UI Clutter on Referer Rows**:
-  - *Mitigation*: When `ruleBuilderMode` is enabled, `renderRefererTable` suppresses the inline tag assignment row (`referer-quick-tag-row`) and hides the `🏷 Tags & Export` management button, while keeping the Referer Tag filter strip (`#referer-tag-filter-bar`) and row tag badges visible so users can still see and filter by their tags.
+- **First Upgrade After Existing Preprocessing Run**:
+  - *Risk*: The user already has `data/dictionaries.json` and browser `localStorage` populated from the current 105 log files, but `data/cache/id-registry.json` does not exist yet.
+  - *Mitigation*: `loadOrSeedIdRegistry()` checks for `data/dictionaries.json` when `data/cache/id-registry.json` is absent and seeds all existing `services`, `uris`, `userAgents`, and `referers` in their exact `0..N-1` order before processing any newly added older or newer log files.
+- **Deleted Log Files Leaving Unused Dictionary Entries**:
+  - *Risk*: If an entry exists in `id-registry.json` from a log file that was later removed from `logs/`, its ID slot `k` must still exist in `dictionaries.json` so subsequent IDs `k+1..N-1` do not shift.
+  - *Mitigation*: `mergeDailyCaches()` populates `globalServices`, `globalUris`, `globalUserAgents`, and `globalReferers` for all keys in `id-registry.json` at their permanent index `k`. Entries with 0 matching tuples in `cube.bin` have `count = 0` and are automatically excluded from facet tables while keeping `O(1)` array indexing intact.
 
 # Testing
 
 ### Validation Approach
-1. **Unit Tests for IIS URL Rewrite XML & Regex Generation (`src/tests/runTests.ts`)**:
-   - Verify *"Allow Service X if Referer Y, unless User-Agent Z"* generates ordered IIS `<rule>` blocks with valid XML, proper regex escaping, and `<action type="CustomResponse" statusCode="403" ... />`.
-   - Verify `RefererHeaderMode` (`referer`, `origin`, `both`):
-     - `referer` emits `{HTTP_REFERER}` condition.
-     - `origin` emits `{HTTP_ORIGIN}` condition.
-     - `both` emits both `{HTTP_REFERER}` and `{HTTP_ORIGIN}` (using `MatchAll` + `negate="true"` for allowlists, and `MatchAny` for blocklists).
-   - Verify Referer Tag expansion converts tagged domains and full URLs (e.g. `conservation.ca.gov`, `https://maps.caloes.ca.gov/app/view`) into clean base-URL regex patterns in the policy XML.
-   - Verify ArcGIS Service rule target includes both `/arcgis/rest/services/<Folder>/<Service>/<Type>` and `/arcgis/rest/directories/arcgisoutput/<Folder>/<Service>_<Type>`.
-2. **Cube Impact Simulation & UI Rendering Tests (`src/tests/runTests.ts`)**:
-   - Verify evaluating a `RewriteRuleGroup` against the test `CubeQueryEngine` accurately computes `blockedRequests`, `blockedBytes`, and `allowedRequests`.
-   - Verify `renderRefererTable` hides `.referer-quick-tag-row` when `ruleBuilderMode` is `true` and shows `[Allow]` / `[Block]` buttons on rows.
+1. **Persistent Build-Cache ID Registry Tests (`src/tests/runTests.ts`)**:
+   - **Seeding from Existing `dictionaries.json`**: Verify that when `data/dictionaries.json` exists and `data/cache/id-registry.json` does not, running `loadOrSeedIdRegistry` / `mergeDailyCaches` preserves 100% of existing IDs (`0..N-1`) and writes `data/cache/id-registry.json`.
+   - **Adding Older Historical Log Files**: Simulate preprocessing `u_ex260901.log` first, recording all assigned `serviceId`, `uriId`, `uaId`, and `refererId` values, and then adding an **older** log file `u_ex260801.log` containing both brand-new URIs/Services/UAs/Referers and overlapping ones. Verify that every item from `u_ex260901.log` keeps its **exact original integer ID**, while brand-new items from `u_ex260801.log` receive new IDs appended at the end.
+2. **Client-Side Self-Healing & Canonical Key Reconciliation Tests (`src/tests/runTests.ts`)**:
+   - Create a `RewriteRuleGroup` with Service, URI, raw User-Agent, Referer, and Referer Tag targets whose numeric IDs (`serviceId: 999`, `uriId: 888`, `uaId: 777`, `tagId: 'old_id'`) are intentionally out of sync with a test dictionary, while their canonical strings (`label`, `stem`, `raw`/`label`, `tagName`) match.
+   - Verify `RewriteRuleStore.reconcileWithDictionaries()` heals all numeric IDs to match the loaded dictionary, `CubeQueryEngine.evaluateRuleGroupsImpact()` blocks the exact expected requests even before/without manual ID editing, and `FacetTablesRenderer` highlights `[✓ Allow]` / `[✕ Block]` rows accurately.
+3. **Non-Destructive `localStorage` Migration & Backup Tests (`src/tests/runTests.ts`)**:
+   - Verify `RefererTagStore` and `RewriteRuleStore` load `v1` payloads cleanly without data loss, preserve unknown fields, and save corrupted JSON payloads to `<key>_backup` instead of silently destroying them.
 
 ### Key Scenarios
-- **Scenario 1: Allow Service X if Referer/Origin is Y, Unless User-Agent is Z**: User toggles Rule Builder Mode, clicks `Allow` on `Environment/Fire_Severity_Zones (MapServer)`, clicks `Allow` on `conservation.ca.gov` (with `Referer or Origin` selected), and clicks `Block` on `Trove/1.0`. The generated IIS XML blocks `Trove/1.0` with `403` and blocks any request to `Fire_Severity_Zones` where neither `HTTP_REFERER` nor `HTTP_ORIGIN` matches `*.conservation.ca.gov`.
-- **Scenario 2: Using a Referer Tag in a Policy**: User assigns the `Internal Agency` tag as `Allow` in a Rule Group; the generated XML expands the tag's items into clean base-URL regex patterns (`https?://([a-z0-9-]+\.)*(conservation\.ca\.gov|caloes\.ca\.gov)...`).
-- **Scenario 3: Clutter-Free Rule Builder Mode**: Entering Rule Builder Mode hides the inline `Apply Tag` bar and `Tags & Export` button on Referers while keeping the `Filter by Tag` strip active, and displays the docked Rule Builder Tray with live `Would Block: X requests` metrics.
+- **Scenario 1: Prepending Older Log Files (`u_ex2608*.log`)**: User adds August 2026 log files before the existing September–December 2026 logs and runs `npm run preprocess`. All existing Service, URI, User-Agent, and Referer IDs remain unchanged; saved Rule Groups, Referer Tags, and `#...` share links continue to match the exact same items.
+- **Scenario 2: Cross-Environment Rule & Tag Resilience**: User opens the dashboard against a freshly built dataset where dictionary IDs differ or after classifier metadata updates. `RewriteRuleStore` and `CubeQueryEngine` reconcile Services, URIs, User-Agents, and Referer Tags by canonical string keys so all rules and simulations remain 100% intact.
+- **Scenario 3: Application Update & `localStorage` Safety**: User updates the application code; existing `localStorage` tags and rule groups load seamlessly and any malformed storage payload is backed up automatically before recovery.
 
 # Delivery Steps
 
-### ✓ Step 1: Implement IIS URL Rewrite Rule Store, Regex/XML Synthesizer, and Cube Impact Simulator
-A dedicated `src/client/ruleBuilder.ts` module and Web Worker simulator manage multi-rule groups, expand Referer Tags and ArcGIS Services into base URL/URI regex patterns, support `HTTP_REFERER` / `HTTP_ORIGIN` / `both` matching, and compute exact blocked vs. allowed traffic metrics.
+### ✓ Step 1: Implement Persistent Build-Cache ID Registry in Preprocessor
+`src/preprocess.ts` maintains `data/cache/id-registry.json` (seeded from existing `data/dictionaries.json` if present) so that `serviceId`, `uriId`, `uaId`, and `refererId` never shift when older or newer log files are added or when classifier rules are updated.
 
-- Extend `src/types.ts` with `RuleDecision`, `RefererHeaderMode`, `RewriteRuleGroup`, `RuleTargetService`, `RuleTargetUri`, `RuleTargetUserAgent`, `RuleTargetReferer`, `RuleTargetRefererTag`, and `RuleImpactSummary`.
-- Create `src/client/ruleBuilder.ts` implementing `RewriteRuleStore` (`localStorage` persistence for named rule groups), `expandRefererKeyToBasePattern` (normalizing tagged domains and full URLs into clean base-URL regexes), ArcGIS Service (`rest/services` + `arcgisoutput`) and URI stem regex builders, `generateIisRewriteXml` (handling explicit `403` blocks, allowlist enforcement with De Morgan `Referer + Origin` conditions, CORS `OPTIONS` and health-check exemptions), and `generatePolicySummaryMarkdown`.
-- Update `src/client/worker.ts` (`CubeQueryEngine`) to evaluate active `RewriteRuleGroup[]` against the filtered hourly cube and return `RuleImpactSummary` (`blockedRequests`, `blockedBytes`, `allowedRequests`, and per-group breakdown).
-- Update `src/server.ts` (`buildClientBundle`) to bundle `ruleBuilder` into `public/js/bundle.js`.
+- Add `PersistentIdRegistry` to `src/types.ts`.
+- Implement `loadOrSeedIdRegistry(cacheDir, dataDir)` and `saveIdRegistry(cacheDir, registry)` in `src/preprocess.ts` so existing IDs in `data/dictionaries.json` are seeded on first run and persisted in `data/cache/id-registry.json` (server-side build cache only).
+- Update `mergeDailyCaches()` in `src/preprocess.ts` to pre-populate `globalServices`, `globalUris`, `globalUserAgents`, and `globalReferers` in their permanent `id-registry.json` index order and append newly discovered keys at the end regardless of log file chronological order.
 
-### ✓ Step 2: Add Rule Builder Mode Toggle, Row Allow/Block Controls, Decluttered Referer View, and Docked Rule Tray
-Toggling Rule Builder Mode displays one-click `[Allow]` and `[Block]` buttons on URI/Service, User-Agent, and Referer rows, hides Referer inline tagging clutter while preserving Tag Filter pills, and shows a docked Rule Builder Tray with live traffic impact.
+### ✓ Step 2: Add Client-Side Canonical Key Reconciliation and Non-Destructive Storage Durability
+`RewriteRuleStore`, `RefererTagStore`, `FacetTablesRenderer`, `CubeQueryEngine`, and `LogViewerApp` self-heal and match targets by canonical string keys (`label`, `stem`, `raw`, `tagName`) and protect `localStorage` data with versioned, backup-safe persistence.
 
-- Update `src/client/tables.ts` (`renderUriTable`, `renderUaTable`, `renderRefererTable`) to render `[✓ Allow]` and `[✕ Block]` action pills when `ruleBuilderMode` is active, and suppress `.referer-quick-tag-row` in `renderRefererTable` during Rule Builder Mode while keeping row tag badges intact.
-- Update `public/index.html`, `public/styles.css`, and `src/client/app.ts` to add the **🛡️ Rule Builder** toggle button in the top bar, hide `#btn-open-tags-modal` while in Rule Builder Mode (keeping `#referer-tag-filter-bar` active), and render the docked **Rule Builder Tray** showing active Rule Group selector, Allow/Block item counts, Referer Tag quick-add selector, `Referer / Origin / Both` toggle, and live simulated `Blocked (403)` request/bandwidth counters.
+- Update `src/client/ruleBuilder.ts` (`RewriteRuleStore`) to store optional `raw` on `RuleTargetUserAgent`, match/toggle targets by both numeric ID and canonical string (`label`, `stem`, `raw`/`label`, `tagName`), implement `reconcileWithDictionaries()`, and back up unparseable `localStorage` payloads to `iis_log_viewer_rewrite_rules_v1_backup`.
+- Update `src/client/tags.ts` (`RefererTagStore`) with versioned storage envelopes, automatic backup on corrupted JSON (`iis_log_viewer_referer_tags_v1_backup`), and JSON export/import helpers.
+- Update `src/client/tables.ts` (`renderUriTable`, `renderUaTable`), `src/client/worker.ts` (`CubeQueryEngine.compileRuleGroups`), `src/client/urlState.ts`, and `src/client/app.ts` so UI row highlights, worker impact bitmasks, startup rule reconciliation, and URL hash restoration work reliably by both ID and canonical string fallback.
+- Rebuild static client bundles (`public/js/bundle.js` and `public/js/worker.js`) via `src/server.ts`.
 
-### ✓ Step 3: Build Multi-Rule Manager & IIS XML Export Modal, Automated Tests, and Documentation
-A full Rule Builder Modal lets users manage multiple named Rule Groups, customize Referer/Origin header modes and safety toggles, preview and copy/download IIS `web.config` XML or Markdown/JSON summaries, verified by unit and integration tests.
+### ✓ Step 3: Add Automated Stability Tests and Update Documentation
+Unit and integration tests verify ID stability when adding older log files, client-side canonical key self-healing, and non-destructive `localStorage` handling, with updated project documentation.
 
-- Add the **IIS URL Rewrite Rule Builder Modal** in `public/index.html`, `public/styles.css`, and `src/client/app.ts` with multi-rule group tabs, categorized `Allow` and `Block` item chips (with per-referer `Referer` / `Origin` / `Both` selector), safety checkboxes (`Exempt OPTIONS`, `Exempt Health Checks`, `Allow Empty Referer`), live XML preview, and **Copy XML**, **Download `web.config`**, **Download Policy Summary (`.md`)**, and **Export/Import JSON** buttons.
-- Add unit and integration tests in `src/tests/runTests.ts` covering `RewriteRuleStore`, `expandRefererKeyToBasePattern` for Referer Tags, `generateIisRewriteXml` across `referer` / `origin` / `both` modes and *"Allow X if Y unless Z"* combinations, UI clutter suppression in `renderRefererTable`, and `CubeQueryEngine` rule impact simulation.
+- Add unit and integration tests in `src/tests/runTests.ts` covering `loadOrSeedIdRegistry`, prepending older daily log caches before existing days without shifting IDs, `RewriteRuleStore.reconcileWithDictionaries`, string-fallback matching in `CubeQueryEngine` and `FacetTablesRenderer`, and `localStorage` backup safety.
+- Run `npm run preprocess` to generate `data/cache/id-registry.json` seeded from the current `data/dictionaries.json` and verify `npm test` passes completely.
 - Update `FEATURES.md`, `README.md`, `documentation/USER_GUIDE.md`, and `documentation/DEVELOPER_GUIDE.md`.

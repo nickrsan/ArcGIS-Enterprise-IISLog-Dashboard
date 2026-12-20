@@ -97,13 +97,21 @@ export class FacetTablesRenderer {
         : this.activeRuleGroup;
 
     const serviceDecisionMap = new Map<number, RuleDecision>();
+    const serviceDecisionByLabel = new Map<string, RuleDecision>();
     const uriDecisionMap = new Map<number, RuleDecision>();
+    const uriDecisionByStem = new Map<string, RuleDecision>();
     if (isRuleMode && activeGroup) {
       for (const s of activeGroup.services) {
         serviceDecisionMap.set(s.serviceId, s.decision);
+        if (s.label) {
+          serviceDecisionByLabel.set(s.label.trim().toLowerCase(), s.decision);
+        }
       }
       for (const u of activeGroup.uris) {
         uriDecisionMap.set(u.uriId, u.decision);
+        if (u.stem) {
+          uriDecisionByStem.set(u.stem.trim().toLowerCase(), u.decision);
+        }
       }
     }
 
@@ -116,10 +124,15 @@ export class FacetTablesRenderer {
       .map((row) => {
         const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
         const numKey = Number(row.key);
+        const normLabel = (row.label || '').trim().toLowerCase();
         const decision = isRuleMode
           ? mode === 'service'
-            ? serviceDecisionMap.get(numKey) ?? null
-            : uriDecisionMap.get(numKey) ?? null
+            ? serviceDecisionMap.get(numKey) ??
+              serviceDecisionByLabel.get(normLabel) ??
+              null
+            : uriDecisionMap.get(numKey) ??
+              uriDecisionByStem.get(normLabel) ??
+              null
           : null;
         const ruleRowClass =
           decision === 'allow'
@@ -207,9 +220,18 @@ export class FacetTablesRenderer {
         : this.activeRuleGroup;
 
     const uaDecisionByKey = new Map<string, RuleDecision>();
+    const uaDecisionByString = new Map<string, RuleDecision>();
     if (isRuleMode && activeGroup) {
       for (const ua of activeGroup.userAgents) {
         uaDecisionByKey.set(ua.key, ua.decision);
+        if (ua.kind === 'raw') {
+          if (ua.label) {
+            uaDecisionByString.set(ua.label.trim().toLowerCase(), ua.decision);
+          }
+          if (ua.raw) {
+            uaDecisionByString.set(ua.raw.trim().toLowerCase(), ua.decision);
+          }
+        }
       }
     }
 
@@ -270,8 +292,11 @@ export class FacetTablesRenderer {
           }
           for (const child of catRow.children) {
             const chBarW = Math.max(1, Math.round((child.count / maxChild) * 100));
+            const normChildLabel = (child.label || '').trim().toLowerCase();
             const childDecision = isRuleMode
-              ? uaDecisionByKey.get(`ua:${child.key}`) ?? null
+              ? uaDecisionByKey.get(`ua:${child.key}`) ??
+                uaDecisionByString.get(normChildLabel) ??
+                null
               : null;
             const childRuleRowClass =
               childDecision === 'allow'
@@ -352,8 +377,11 @@ export class FacetTablesRenderer {
         .map((row) => {
           const barW = Math.max(1, Math.round((row.count / maxCount) * 100));
           const catClass = `ua-cat-${row.category || 'bot_script'}`;
+          const normRowLabel = (row.label || '').trim().toLowerCase();
           const rawDecision = isRuleMode
-            ? uaDecisionByKey.get(`ua:${row.key}`) ?? null
+            ? uaDecisionByKey.get(`ua:${row.key}`) ??
+              uaDecisionByString.get(normRowLabel) ??
+              null
             : null;
           const rawRuleRowClass =
             rawDecision === 'allow'
